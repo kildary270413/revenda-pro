@@ -21,7 +21,16 @@ for _p in (_BASE_DIR, _MEIPASS_DIR):
     if _p and _p not in sys.path:
         sys.path.insert(0, _p)
 
-from caminhos import obter_pasta_fotos
+try:
+    from caminhos import obter_pasta_fotos
+except ImportError:
+    from pathlib import Path as _Path
+    import os as _os
+    def obter_pasta_fotos(loja_id=None):
+        base = _Path(_os.environ.get("REVENDA_FOTOS_DIR", "/tmp/revenda_pro_fotos"))
+        pasta = base / (f"loja_{loja_id}" if loja_id is not None else "padrao")
+        pasta.mkdir(parents=True, exist_ok=True)
+        return str(pasta)
 from database import (
     autenticar_usuario,
     conectar_loja,
