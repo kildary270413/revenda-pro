@@ -1,7 +1,8 @@
+import hashlib
 import os
-import sqlite3
 import sys
 import tempfile
+import time
 import xml.etree.ElementTree as ET
 from datetime import date, datetime
 import pandas as pd
@@ -21,26 +22,33 @@ for _p in (_BASE_DIR, _MEIPASS_DIR):
         sys.path.insert(0, _p)
 
 from caminhos import obter_pasta_fotos
-from database import autenticar_usuario, conectar, criar_tabelas, hash_senha
+from database import (
+    autenticar_usuario,
+    conectar_loja,
+    conectar_mestre,
+    criar_tabelas,
+    criar_tabelas_loja,
+    hash_senha,
+    listar_lojas,
+    obter_loja_por_id,
+    sanitizar_codigo_loja,
+)
 from gerador_pdf import gerar_contrato_venda
 
-st.set_page_config(page_title="Revenda Pro - Gestão de Usados", page_icon="🚘", layout="wide")
+st.set_page_config(page_title="Revenda Pro - Multi-Loja", page_icon="ðŸš˜", layout="wide")
 
 st.markdown(
     """
 <style>
-    /* Fundo e borda sutil da barra lateral */
     [data-testid="stSidebar"] {
         background-color: #F8FAFC;
         border-right: 1px solid #E2E8F0;
     }
 
-    /* Espaçamento entre os itens do menu lateral */
     [data-testid="stSidebar"] [data-testid="stRadio"] > div[role="radiogroup"] {
         gap: 7px;
     }
 
-    /* Transforma as opções do radio em botões estilo menu lateral */
     [data-testid="stSidebar"] [data-testid="stRadio"] label {
         background-color: #FFFFFF;
         border: 1px solid #E2E8F0;
@@ -59,7 +67,6 @@ st.markdown(
         transform: translateX(2px);
     }
 
-    /* Destaque no item selecionado */
     [data-testid="stSidebar"] [data-testid="stRadio"] label:has(input:checked) {
         background-color: #1D4ED8;
         border-color: #1D4ED8;
@@ -68,7 +75,6 @@ st.markdown(
         box-shadow: 0 3px 8px rgba(29, 78, 216, 0.22);
     }
 
-    /* Botões na barra lateral (ex: Sair do Sistema) */
     [data-testid="stSidebar"] .stButton > button {
         border-radius: 10px;
         font-weight: 600;
@@ -105,6 +111,70 @@ URLS_NFE_AUTORIZACAO = {
 }
 
 
+def _cfg_valor(chave: str) -> str:
+    val = (os.environ.get(chave) or "").strip()
+    if not val:
+        try:
+            val = str(st.secrets.get(chave, "")).strip()
+        except Exception:
+            val = ""
+    return val
+
+
+def foto_exibivel(foto_path: str | None) -> bool:
+    p = str(foto_path or "").strip()
+    if not p:
+        return False
+    if p.startswith("http://") or p.startswith("https://"):
+        return True
+    return os.path.exists(p)
+
+
+def salvar_foto_veiculo(arquivo_upload, placa: str, pasta_fotos: str, codigo_loja: str = "loja_principal") -> tuple[str, str]:
+    conteudo = bytes(arquivo_upload.getbuffer())
+    nome_limpo = "".join(ch if ch.isalnum() or ch in ("-", "_", ".") else "_" for ch in (arquivo_upload.name or "foto.jpg"))
+    placa_limpa = apenas_digitos(placa) or "VEICULO"
+    cod_loja = sanitizar_codigo_loja(codigo_loja)
+
+    cloud_name = _cfg_valor("CLOUDINARY_CLOUD_NAME")
+    api_key = _cfg_valor("CLOUDINARY_API_KEY")
+    api_secret = _cfg_valor("CLOUDINARY_API_SECRET")
+
+    if cloud_name and api_key and api_secret:
+        try:
+            timestamp = str(int(time.time()))
+            folder = f"revenda_pro/{cod_loja}/veiculos"
+            public_id = f"{placa_limpa}_{timestamp}"
+            assinatura_base = f"folder={folder}&public_id={public_id}&timestamp={timestamp}{api_secret}"
+            signature = hashlib.sha1(assinatura_base.encode("utf-8")).hexdigest()
+
+            url_upload = f"https://api.cloudinary.com/v1_1/{cloud_name}/image/upload"
+            resp = requests.post(
+                url_upload,
+                data={
+                    "api_key": api_key,
+                    "timestamp": timestamp,
+                    "signature": signature,
+                    "folder": folder,
+                    "public_id": public_id,
+                },
+                files={"file": (nome_limpo, conteudo)},
+                timeout=25,
+            )
+            if resp.status_code in (200, 201):
+                dados = resp.json()
+                url_segura = dados.get("secure_url") or dados.get("url")
+                if url_segura:
+                    return str(url_segura), "nuvem"
+        except Exception:
+            pass
+
+    caminho_local = os.path.join(pasta_fotos, f"{cod_loja}_{placa_limpa}_{nome_limpo}")
+    with open(caminho_local, "wb") as f:
+        f.write(conteudo)
+    return caminho_local, "local"
+
+
 def ler_df(sql: str, conn) -> pd.DataFrame:
     raw = getattr(conn, "_conn", conn)
     return pd.read_sql_query(sql, raw)
@@ -122,34 +192,36 @@ def formatar_brl(valor) -> str:
     return f"R$ {num:,.2f}".replace(",", "X").replace(".", ",").replace("X", ".")
 
 
-def obter_pasta_base_gravavel() -> str:
+def obter_pasta_base_gravavel(codigo_loja: str = "loja_principal") -> str:
     local_app = os.environ.get("LOCALAPPDATA")
-    if local_app:
-        pasta = os.path.join(local_app, "RevendaPro")
-    else:
-        pasta = os.path.join(tempfile.gettempdir(), "RevendaPro")
+    base = os.path.join(local_app, "RevendaPro") if local_app else os.path.join(tempfile.gettempdir(), "RevendaPro")
+    cod = sanitizar_codigo_loja(codigo_loja)
+    pasta = base if cod == "loja_principal" else os.path.join(base, "lojas_arquivos", cod)
     os.makedirs(pasta, exist_ok=True)
     return pasta
 
 
-def obter_pasta_fotos_segura() -> str:
-    try:
-        p = obter_pasta_fotos()
-        os.makedirs(p, exist_ok=True)
-        return p
-    except Exception:
-        p = os.path.join(obter_pasta_base_gravavel(), "fotos")
-        os.makedirs(p, exist_ok=True)
-        return p
+def obter_pasta_fotos_segura(codigo_loja: str = "loja_principal") -> str:
+    cod = sanitizar_codigo_loja(codigo_loja)
+    if cod == "loja_principal":
+        try:
+            p = obter_pasta_fotos()
+            os.makedirs(p, exist_ok=True)
+            return p
+        except Exception:
+            pass
+    p = os.path.join(obter_pasta_base_gravavel(cod), "fotos")
+    os.makedirs(p, exist_ok=True)
+    return p
 
 
-def obter_pasta_notas() -> str:
-    pasta = os.path.join(obter_pasta_base_gravavel(), "notas_fiscais")
+def obter_pasta_notas(codigo_loja: str = "loja_principal") -> str:
+    pasta = os.path.join(obter_pasta_base_gravavel(codigo_loja), "notas_fiscais")
     os.makedirs(pasta, exist_ok=True)
     return pasta
 
 
-def inicializar_tabelas_fiscais(conn) -> None:
+def inicializar_tabelas_fiscais(conn, loja: dict) -> None:
     is_pg = getattr(conn, "_is_pg", False)
     pk_auto = "SERIAL PRIMARY KEY" if is_pg else "INTEGER PRIMARY KEY AUTOINCREMENT"
     real_type = "DOUBLE PRECISION" if is_pg else "REAL"
@@ -182,11 +254,13 @@ def inicializar_tabelas_fiscais(conn) -> None:
 
     existe_cfg = conn.execute("SELECT id FROM config_fiscal WHERE id = 1").fetchone()
     if not existe_cfg:
+        nome_loja = str(loja.get("nome_sistema") or "Revenda Pro").strip()
         conn.execute(
             """
             INSERT INTO config_fiscal (id, razao_social, nome_fantasia, uf, codigo_mun, municipio)
-            VALUES (1, 'Revenda Pro Veiculos LTDA', 'Revenda Pro', 'RN', '2408102', 'Natal')
-            """
+            VALUES (1, ?, ?, 'RN', '2408102', 'Natal')
+            """,
+            (nome_loja, nome_loja),
         )
 
     conn.execute(
@@ -230,7 +304,7 @@ def inspecionar_certificado_pfx(pfx_path: str, senha: str) -> tuple[bool, str]:
     if not caminho:
         return False, "Informe o caminho do arquivo .pfx."
     if not os.path.exists(caminho):
-        return False, "Arquivo .pfx não encontrado no caminho informado."
+        return False, "Arquivo .pfx nÃ£o encontrado no caminho informado."
     try:
         from cryptography.hazmat.primitives.serialization.pkcs12 import load_key_and_certificates
         with open(caminho, "rb") as f:
@@ -238,12 +312,12 @@ def inspecionar_certificado_pfx(pfx_path: str, senha: str) -> tuple[bool, str]:
         senha_bytes = senha.encode("utf-8") if senha else None
         chave_priv, cert, _ = load_key_and_certificates(pfx_bytes, senha_bytes)
         if chave_priv is None or cert is None:
-            return False, "Certificado .pfx inválido ou sem chave privada."
+            return False, "Certificado .pfx invÃ¡lido ou sem chave privada."
         subject_cn = cert.subject.rfc4514_string()
         validade = cert.not_valid_after_utc.strftime("%d/%m/%Y") if hasattr(cert, "not_valid_after_utc") else str(cert.not_valid_after)
-        return True, f"Válido até {validade} | Titular: {subject_cn}"
+        return True, f"VÃ¡lido atÃ© {validade} | Titular: {subject_cn}"
     except ImportError:
-        return False, "Biblioteca 'cryptography' não instalada no Python."
+        return False, "Biblioteca 'cryptography' nÃ£o instalada no Python."
     except Exception as exc:
         return False, f"Falha ao abrir certificado .pfx: {exc}"
 
@@ -269,7 +343,7 @@ def gerar_chave_acesso_nfe(uf_cod: str, aamm: str, cnpj: str, mod: str, serie: i
 def assinar_xml_com_pfx(xml_string: str, pfx_path: str, senha: str) -> tuple[str, bool, str]:
     caminho = (pfx_path or "").strip()
     if not caminho or not os.path.exists(caminho):
-        return xml_string, False, "Certificado A1 não informado."
+        return xml_string, False, "Certificado A1 nÃ£o informado."
     try:
         from cryptography.hazmat.primitives.serialization.pkcs12 import load_key_and_certificates
         from lxml import etree
@@ -308,7 +382,7 @@ def transmitir_sefaz_nfe(cfg: dict, xml_conteudo: str) -> tuple[bool, str, str]:
     url_custom = (cfg.get("url_sefaz_custom") or "").strip()
     url = url_custom or URLS_NFE_AUTORIZACAO.get((uf, amb))
     if not url:
-        return False, "SEM-URL", f"URL SEFAZ não cadastrada para UF {uf} em {amb}."
+        return False, "SEM-URL", f"URL SEFAZ nÃ£o cadastrada para UF {uf} em {amb}."
 
     c_uf = CODIGOS_UF.get(uf, "24")
     id_lote = datetime.now().strftime("%Y%m%d%H%M%S")
@@ -378,11 +452,11 @@ def transmitir_sefaz_nfe(cfg: dict, xml_conteudo: str) -> tuple[bool, str, str]:
             pass
         return False, f"HTTP-{resp.status_code}", f"Resposta SEFAZ (HTTP {resp.status_code}): {texto_resp[:240]}"
     except Exception as exc:
-        return False, f"OFFLINE-{id_lote[-6:]}", f"Sem transmissão SEFAZ ({exc})"
+        return False, f"OFFLINE-{id_lote[-6:]}", f"Sem transmissÃ£o SEFAZ ({exc})"
 
 
-def gerar_xml_nfe(cfg: dict, venda_info: dict, chave: str, protocolo: str, numero: int, serie: int) -> str:
-    pasta_notas = obter_pasta_notas()
+def gerar_xml_nfe(cfg: dict, venda_info: dict, chave: str, protocolo: str, numero: int, serie: int, codigo_loja: str) -> str:
+    pasta_notas = obter_pasta_notas(codigo_loja)
     nome_arq = f"NFe_{serie:03d}_{numero:09d}_{chave}.xml"
     caminho_xml = os.path.join(pasta_notas, nome_arq)
 
@@ -412,7 +486,7 @@ def gerar_xml_nfe(cfg: dict, venda_info: dict, chave: str, protocolo: str, numer
     ET.SubElement(ide, "indFinal").text = "1"
     ET.SubElement(ide, "indPres").text = "1"
     ET.SubElement(ide, "procEmi").text = "0"
-    ET.SubElement(ide, "verProc").text = "RevendaPro-1.2"
+    ET.SubElement(ide, "verProc").text = "RevendaPro-2.0"
 
     emit = ET.SubElement(inf_nfe, "emit")
     ET.SubElement(emit, "CNPJ").text = apenas_digitos(cfg.get("cnpj")).zfill(14)[:14]
@@ -524,8 +598,8 @@ def limpar_latin1(texto: str) -> str:
     return str(texto or "").encode("latin-1", errors="replace").decode("latin-1")
 
 
-def gerar_danfe_pdf(cfg: dict, venda_info: dict, chave: str, protocolo: str, numero: int, serie: int, status_nfe: str) -> str:
-    pasta_notas = obter_pasta_notas()
+def gerar_danfe_pdf(cfg: dict, venda_info: dict, chave: str, protocolo: str, numero: int, serie: int, status_nfe: str, codigo_loja: str) -> str:
+    pasta_notas = obter_pasta_notas(codigo_loja)
     nome_pdf = f"DANFE_NFe_{serie:03d}_{numero:09d}.pdf"
     caminho_pdf = os.path.join(pasta_notas, nome_pdf)
 
@@ -587,7 +661,7 @@ def gerar_danfe_pdf(cfg: dict, venda_info: dict, chave: str, protocolo: str, num
     return caminho_pdf
 
 
-def emitir_nota_para_venda(conn, cfg: dict, venda_info: dict, venda_id: int | None) -> tuple[str, str, str, str, str]:
+def emitir_nota_para_venda(conn, cfg: dict, venda_info: dict, venda_id: int | None, codigo_loja: str) -> tuple[str, str, str, str, str]:
     serie = int(cfg.get("serie_nfe") or 1)
     numero = int(cfg.get("proximo_numero") or 1)
     uf = (cfg.get("uf") or "RN").upper().strip()
@@ -595,11 +669,11 @@ def emitir_nota_para_venda(conn, cfg: dict, venda_info: dict, venda_id: int | No
     aamm = datetime.now().strftime("%y%m")
     chave = gerar_chave_acesso_nfe(uf_cod, aamm, cfg.get("cnpj") or "", "55", serie, numero)
 
-    pasta_notas = obter_pasta_notas()
+    pasta_notas = obter_pasta_notas(codigo_loja)
     nome_arq = f"NFe_{serie:03d}_{numero:09d}_{chave}.xml"
     xml_path = os.path.join(pasta_notas, nome_arq)
 
-    xml_gerado = gerar_xml_nfe(cfg, venda_info, chave, "PENDENTE", numero, serie)
+    xml_gerado = gerar_xml_nfe(cfg, venda_info, chave, "PENDENTE", numero, serie, codigo_loja)
     with open(xml_gerado, "r", encoding="utf-8") as f_xml_in:
         xml_texto = f_xml_in.read()
 
@@ -622,7 +696,7 @@ def emitir_nota_para_venda(conn, cfg: dict, venda_info: dict, venda_id: int | No
     else:
         status_nfe = f"XML + DANFE Gerados ({cfg.get('ambiente', 'Homologacao')})"
 
-    pdf_path = gerar_danfe_pdf(cfg, venda_info, chave, protocolo, numero, serie, status_nfe)
+    pdf_path = gerar_danfe_pdf(cfg, venda_info, chave, protocolo, numero, serie, status_nfe, codigo_loja)
     resumo_retorno = f"{msg_assinatura} | {msg_sefaz}"
 
     conn.execute(
@@ -662,8 +736,7 @@ def emitir_nota_para_venda(conn, cfg: dict, venda_info: dict, venda_id: int | No
     return chave, protocolo, xml_path, pdf_path, resumo_retorno
 
 
-def montar_anuncio_whatsapp(veiculo) -> str:
-    """Monta um texto de anúncio formatado com os dados do veículo para WhatsApp."""
+def montar_anuncio_whatsapp(veiculo, loja: dict | None = None) -> str:
     marca = veiculo.get("marca", "")
     modelo = veiculo.get("modelo", "")
     ano = veiculo.get("ano", veiculo.get("ano_fab_mod", ""))
@@ -671,102 +744,146 @@ def montar_anuncio_whatsapp(veiculo) -> str:
     km = veiculo.get("km", 0)
     preco = float(veiculo.get("preco_loja", veiculo.get("valor_venda", 0.0)))
     obs = (veiculo.get("observacoes_avaria", "") or "").strip()
+    foto = str(veiculo.get("foto_path") or "").strip()
+
+    nome_loja = (loja or {}).get("nome_sistema") or "Nossa Loja"
+    whats_loja = (loja or {}).get("whatsapp_contato") or "(84) 98803-3455"
 
     km_formatado = f"{int(km):,}".replace(",", ".") if pd.notna(km) else "0"
     preco_formatado = formatar_brl(preco)
 
     linhas = [
-        f"🚘 *{marca} {modelo}* ({ano})",
+        f"ðŸš˜ *{marca} {modelo}* ({ano}) â€” *{nome_loja}*",
         "",
-        f"💰 *Valor:* {preco_formatado}",
-        f"🎨 *Cor:* {cor}",
-        f"🛣️ *KM:* {km_formatado} km",
+        f"ðŸ’° *Valor:* {preco_formatado}",
+        f"ðŸŽ¨ *Cor:* {cor}",
+        f"ðŸ›£ï¸ *KM:* {km_formatado} km",
     ]
 
     if obs:
-        linhas.append(f"📋 *Destaques / Observações:* {obs}")
+        linhas.append(f"ðŸ“‹ *Destaques / ObservaÃ§Ãµes:* {obs}")
+
+    if foto.startswith("http://") or foto.startswith("https://"):
+        linhas.append(f"ðŸ“¸ *Foto:* {foto}")
 
     linhas.extend(
         [
             "",
-            "✅ Documentação em dia e procedência verificada!",
-            "🔄 Aceitamos troca e facilitamos a negociação.",
+            "âœ… DocumentaÃ§Ã£o em dia e procedÃªncia verificada!",
+            "ðŸ”„ Aceitamos troca e facilitamos a negociaÃ§Ã£o.",
             "",
-            "📲 Fale com *Kildare* pelo WhatsApp: *(84) 98803-3455*",
+            f"ðŸ“² Fale com *{nome_loja}* pelo WhatsApp: *{whats_loja}*",
         ]
     )
 
     return "\n".join(linhas)
 
 
-def tela_login():
-    st.markdown("## 🔐 Acesso ao Sistema — Revenda de Usados")
-    st.caption("Entre com seu usuário e senha para acessar conforme o seu perfil.")
+def tela_login(lojas_ativas: list[dict]):
+    st.markdown("## ðŸ” Acesso ao Sistema Multi-Loja")
+    st.caption("Entre com seu usuÃ¡rio, senha e selecione a loja.")
 
     col_esq, col_centro, col_dir = st.columns([1, 1.4, 1])
     with col_centro:
         with st.container(border=True):
             st.markdown("### Entrar")
+            mapa_lojas = {f"{l['nome_sistema']} ({l['codigo_loja']})": l for l in lojas_ativas}
             with st.form("form_login"):
-                usuario = st.text_input("Usuário")
+                loja_sel_label = st.selectbox("Loja / Unidade", list(mapa_lojas.keys()))
+                usuario = st.text_input("UsuÃ¡rio")
                 senha = st.text_input("Senha", type="password")
                 entrar = st.form_submit_button("Acessar Sistema", use_container_width=True)
 
             if entrar:
                 if not usuario.strip() or not senha:
-                    st.warning("Preencha usuário e senha.")
+                    st.warning("Preencha usuÃ¡rio e senha.")
                 else:
                     resultado = autenticar_usuario(usuario, senha)
                     if resultado is None:
-                        st.error("Usuário ou senha inválidos.")
+                        st.error("UsuÃ¡rio ou senha invÃ¡lidos.")
                     elif resultado.get("bloqueado"):
-                        st.error("Este usuário está desativado. Fale com o administrador.")
+                        st.error("Este usuÃ¡rio estÃ¡ desativado. Fale com o administrador.")
                     else:
+                        loja_escolhida = mapa_lojas[loja_sel_label]
+                        loja_vinculada_id = resultado.get("loja_id")
+                        if loja_vinculada_id and int(loja_vinculada_id) != int(loja_escolhida["id"]) and resultado["usuario"] != "admin":
+                            loja_real = obter_loja_por_id(int(loja_vinculada_id))
+                            if loja_real and loja_real["ativa"]:
+                                loja_escolhida = loja_real
                         st.session_state["usuario_logado"] = resultado
+                        st.session_state["loja_ativa_id"] = int(loja_escolhida["id"])
                         st.rerun()
 
-            st.info("Primeiro acesso padrão: usuário **admin** | senha **admin123**")
+            st.info("Primeiro acesso padrÃ£o: usuÃ¡rio **admin** | senha **admin123**")
 
 
-# Inicialização segura da pasta e do banco
 try:
-    pasta_fotos = obter_pasta_fotos_segura()
     criar_tabelas()
-    conn = conectar()
-    inicializar_tabelas_fiscais(conn)
+    lojas_disponiveis = listar_lojas(apenas_ativas=True)
+    if not lojas_disponiveis:
+        lojas_disponiveis = listar_lojas(apenas_ativas=False)
 except Exception as e:
-    st.error(f"Erro ao iniciar o banco de dados: {e}")
+    st.error(f"Erro ao iniciar o banco mestre: {e}")
     st.stop()
 
 if "usuario_logado" not in st.session_state:
-    tela_login()
+    tela_login(lojas_disponiveis)
     st.stop()
 
 usuario_atual = st.session_state["usuario_logado"]
 eh_admin = usuario_atual["perfil"] == "admin"
 perfil_label = "Administrador" if eh_admin else "Vendedor"
 
-cfg_fiscal = buscar_config_fiscal(conn)
+loja_ativa_id = st.session_state.get("loja_ativa_id") or usuario_atual.get("loja_id") or lojas_disponiveis[0]["id"]
+loja_atual = obter_loja_por_id(int(loja_ativa_id)) or lojas_disponiveis[0]
 
-# --- BARRA LATERAL ---
+try:
+    criar_tabelas_loja(loja_atual)
+    conn = conectar_loja(loja_atual)
+    inicializar_tabelas_fiscais(conn, loja_atual)
+    cfg_fiscal = buscar_config_fiscal(conn)
+    pasta_fotos = obter_pasta_fotos_segura(loja_atual["codigo_loja"])
+except Exception as e:
+    st.error(f"Erro ao conectar ao banco da loja '{loja_atual['nome_sistema']}': {e}")
+    st.stop()
+
+nome_sistema_loja = str(loja_atual.get("nome_sistema") or "Revenda Pro").strip()
+codigo_loja_atual = sanitizar_codigo_loja(loja_atual.get("codigo_loja") or "loja_principal")
+tem_db_proprio = bool((loja_atual.get("db_url") or "").strip())
+
 with st.sidebar:
-    st.markdown(f"### 👤 {usuario_atual['nome']}")
+    st.markdown(f"## ðŸª {nome_sistema_loja}")
+    st.caption(f"Banco da loja: {'PostgreSQL dedicado' if tem_db_proprio else f'SQLite ({codigo_loja_atual})'}")
+    st.divider()
+
+    st.markdown(f"### ðŸ‘¤ {usuario_atual['nome']}")
     st.caption(f"Perfil: **{perfil_label}** (`@{usuario_atual['usuario']}`)")
+
+    if eh_admin and len(lojas_disponiveis) > 1:
+        mapa_troca = {f"{l['nome_sistema']} ({l['codigo_loja']})": int(l["id"]) for l in lojas_disponiveis}
+        labels_troca = list(mapa_troca.keys())
+        label_atual = next((k for k, v in mapa_troca.items() if v == int(loja_atual["id"])), labels_troca[0])
+        novo_label_loja = st.selectbox("Trocar Loja Ativa", labels_troca, index=labels_troca.index(label_atual))
+        novo_loja_id = mapa_troca[novo_label_loja]
+        if novo_loja_id != int(loja_atual["id"]):
+            st.session_state["loja_ativa_id"] = novo_loja_id
+            st.rerun()
 
     if eh_admin:
         opcoes_menu = [
-            "Visão Geral",
-            "Estoque & Preparação",
+            "VisÃ£o Geral",
+            "Estoque & PreparaÃ§Ã£o",
             "Comprar / Captar Carro",
-            "Lançar Despesa no Carro",
+            "LanÃ§ar Despesa no Carro",
             "Clientes",
             "Vender / Trocar",
             "Nota Fiscal (NF-e)",
-            "Usuários & Permissões",
+            "Lojas & Bancos",
+            "UsuÃ¡rios & PermissÃµes",
         ]
     else:
         opcoes_menu = [
-            "Estoque & Preparação",
+            "Estoque & PreparaÃ§Ã£o",
             "Clientes",
             "Vender / Trocar",
         ]
@@ -778,43 +895,44 @@ with st.sidebar:
     if "menu_radio" not in st.session_state or st.session_state["menu_radio"] not in opcoes_menu:
         st.session_state["menu_radio"] = opcoes_menu[0]
 
-    menu = st.radio("Módulos do Sistema", opcoes_menu, key="menu_radio")
+    menu = st.radio("MÃ³dulos do Sistema", opcoes_menu, key="menu_radio")
 
     st.divider()
-    if st.button("🚪 Sair do Sistema", use_container_width=True):
+    if st.button("ðŸšª Sair do Sistema", use_container_width=True):
         del st.session_state["usuario_logado"]
+        st.session_state.pop("loja_ativa_id", None)
         st.session_state.pop("menu_radio", None)
         st.rerun()
 
-# --- CABEÇALHO SUPERIOR ---
 col_tit, col_badge = st.columns([4, 1])
 with col_tit:
-    st.title("🚘 Gestão de Compra e Venda de Usados")
+    st.title(f"ðŸš˜ {nome_sistema_loja}")
+    if loja_atual.get("subtitulo"):
+        st.caption(loja_atual["subtitulo"])
 with col_badge:
     st.markdown("")
     st.info(f"**Perfil:** {perfil_label}")
 
 st.divider()
 
-# --- 1. VISÃO GERAL (SOMENTE ADMIN) ---
-if menu == "Visão Geral":
+if menu == "VisÃ£o Geral":
     if not eh_admin:
         st.warning("Acesso restrito a Administradores.")
         st.stop()
 
-    st.subheader("Resumo Financeiro e Operacional")
+    st.subheader(f"Resumo Financeiro e Operacional â€” {nome_sistema_loja}")
 
     col_a, col_b, col_c, col_d = st.columns(4)
-    if col_a.button("➕ Comprar / Captar Carro", use_container_width=True):
+    if col_a.button("âž• Comprar / Captar Carro", use_container_width=True):
         st.session_state["ir_para"] = "Comprar / Captar Carro"
         st.rerun()
-    if col_b.button("🛠️ Lançar Despesa", use_container_width=True):
-        st.session_state["ir_para"] = "Lançar Despesa no Carro"
+    if col_b.button("ðŸ› ï¸ LanÃ§ar Despesa", use_container_width=True):
+        st.session_state["ir_para"] = "LanÃ§ar Despesa no Carro"
         st.rerun()
-    if col_c.button("💰 Fechar Venda", use_container_width=True):
+    if col_c.button("ðŸ’° Fechar Venda", use_container_width=True):
         st.session_state["ir_para"] = "Vender / Trocar"
         st.rerun()
-    if col_d.button("🧾 Nota Fiscal (NF-e)", use_container_width=True):
+    if col_d.button("ðŸ§¾ Nota Fiscal (NF-e)", use_container_width=True):
         st.session_state["ir_para"] = "Nota Fiscal (NF-e)"
         st.rerun()
 
@@ -823,7 +941,7 @@ if menu == "Visão Geral":
     df_vendas = ler_df("SELECT * FROM vendas", conn)
 
     em_estoque = (
-        df_v[df_v["status"].isin(["Disponível", "Em Preparação", "Reservado"])]
+        df_v[df_v["status"].isin(["DisponÃ­vel", "Em PreparaÃ§Ã£o", "Reservado"])]
         if not df_v.empty
         else pd.DataFrame()
     )
@@ -835,14 +953,14 @@ if menu == "Visão Geral":
     )
 
     c1, c2, c3, c4 = st.columns(4)
-    c1.metric("Carros no Pátio/Oficina", len(em_estoque))
-    c2.metric("Investido no Pátio", formatar_brl(custo_compra_estoque + despesas_estoque))
+    c1.metric("Carros no PÃ¡tio/Oficina", len(em_estoque))
+    c2.metric("Investido no PÃ¡tio", formatar_brl(custo_compra_estoque + despesas_estoque))
     c3.metric("Total Vendido", formatar_brl(df_vendas["valor_venda_final"].sum() if not df_vendas.empty else 0.0))
-    c4.metric("Lucro Líquido Realizado", formatar_brl(df_vendas["lucro_liquido"].sum() if not df_vendas.empty else 0.0))
+    c4.metric("Lucro LÃ­quido Realizado", formatar_brl(df_vendas["lucro_liquido"].sum() if not df_vendas.empty else 0.0))
 
-    st.markdown("### Carros Ativos no Pátio")
+    st.markdown("### Carros Ativos no PÃ¡tio")
     if em_estoque.empty:
-        st.info("Nenhum veículo ativo no momento.")
+        st.info("Nenhum veÃ­culo ativo no momento.")
     else:
         st.dataframe(
             em_estoque[["id", "origem", "marca", "modelo", "ano_fab_mod", "placa", "valor_compra", "valor_venda", "status"]],
@@ -850,9 +968,9 @@ if menu == "Visão Geral":
             hide_index=True,
         )
 
-    st.markdown("### Últimas Vendas Registradas")
+    st.markdown("### Ãšltimas Vendas Registradas")
     if df_vendas.empty:
-        st.caption("Nenhuma venda registrada até o momento.")
+        st.caption("Nenhuma venda registrada atÃ© o momento.")
     else:
         st.dataframe(
             df_vendas[["id", "data_venda", "vendedor_usuario", "valor_venda_final", "forma_pagamento", "lucro_liquido"]],
@@ -860,9 +978,8 @@ if menu == "Visão Geral":
             hide_index=True,
         )
 
-# --- 2. ESTOQUE & PREPARAÇÃO ---
-elif menu == "Estoque & Preparação":
-    st.subheader("Estoque e Preparação de Veículos")
+elif menu == "Estoque & PreparaÃ§Ã£o":
+    st.subheader(f"Estoque e PreparaÃ§Ã£o de VeÃ­culos â€” {nome_sistema_loja}")
 
     query = """
     SELECT v.id, v.origem, v.marca, v.modelo, v.ano_fab_mod, v.placa,
@@ -879,11 +996,11 @@ elif menu == "Estoque & Preparação":
     df_estoque = ler_df(query, conn)
 
     if df_estoque.empty:
-        st.info("Nenhum veículo disponível ou em preparação no momento.")
+        st.info("Nenhum veÃ­culo disponÃ­vel ou em preparaÃ§Ã£o no momento.")
     else:
         f1, f2, f3 = st.columns([2, 1.5, 1.5])
         busca_texto = f1.text_input("Buscar por marca, modelo ou placa").strip().lower()
-        filtro_status = f2.selectbox("Status", ["Todos", "Em Preparação", "Disponível", "Reservado"])
+        filtro_status = f2.selectbox("Status", ["Todos", "Em PreparaÃ§Ã£o", "DisponÃ­vel", "Reservado"])
         filtro_origem = f3.selectbox("Modalidade", ["Todas", "Compra Direta", "Consignado", "Troca"])
 
         df_filtrado = df_estoque.copy()
@@ -900,7 +1017,7 @@ elif menu == "Estoque & Preparação":
             df_filtrado = df_filtrado[mascara]
 
         if df_filtrado.empty:
-            st.warning("Nenhum veículo corresponde aos filtros selecionados.")
+            st.warning("Nenhum veÃ­culo corresponde aos filtros selecionados.")
         else:
             df_exibicao = df_filtrado.rename(columns={"ano_fab_mod": "ano", "valor_venda": "preco_loja"})
             if eh_admin:
@@ -917,39 +1034,39 @@ elif menu == "Estoque & Preparação":
             st.dataframe(df_exibicao[colunas_visiveis], use_container_width=True, hide_index=True)
 
             st.divider()
-            st.markdown("### 📲 Gerar Anúncio Pronto para WhatsApp")
+            st.markdown("### ðŸ“² Gerar AnÃºncio Pronto para WhatsApp")
             opcoes_anuncio = {
-                f"{r['placa']} — {r['marca']} {r['modelo']} ({r['ano_fab_mod']}) | {formatar_brl(r['valor_venda'])}": r
+                f"{r['placa']} â€” {r['marca']} {r['modelo']} ({r['ano_fab_mod']}) | {formatar_brl(r['valor_venda'])}": r
                 for _, r in df_filtrado.iterrows()
             }
-            carro_anuncio_sel = st.selectbox("Escolha o veículo para montar o anúncio", list(opcoes_anuncio.keys()))
+            carro_anuncio_sel = st.selectbox("Escolha o veÃ­culo para montar o anÃºncio", list(opcoes_anuncio.keys()))
             dados_anuncio = opcoes_anuncio[carro_anuncio_sel]
 
             col_img, col_txt = st.columns([1, 2])
             with col_img:
-                if dados_anuncio.get("foto_path") and os.path.exists(dados_anuncio["foto_path"]):
+                if foto_exibivel(dados_anuncio.get("foto_path")):
                     st.image(dados_anuncio["foto_path"], use_container_width=True, caption=f"Placa {dados_anuncio['placa']}")
                 else:
-                    st.caption("Sem foto cadastrada para este veículo.")
+                    st.caption("Sem foto cadastrada para este veÃ­culo.")
 
             with col_txt:
-                texto_anuncio = montar_anuncio_whatsapp(dados_anuncio)
+                texto_anuncio = montar_anuncio_whatsapp(dados_anuncio, loja_atual)
                 st.text_area(
                     "Texto formatado para copiar e colar no WhatsApp",
                     value=texto_anuncio,
-                    height=230,
+                    height=240,
                 )
 
             if eh_admin:
                 st.divider()
-                st.markdown("### 🔄 Alterar Status (Em Preparação / Disponível / Reservado)")
-                lista_status = ["Em Preparação", "Disponível", "Reservado"]
+                st.markdown("### ðŸ”„ Alterar Status (Em PreparaÃ§Ã£o / DisponÃ­vel / Reservado)")
+                lista_status = ["Em PreparaÃ§Ã£o", "DisponÃ­vel", "Reservado"]
                 opcoes_status_rapido = {
-                    f"{r['placa']} — {r['marca']} {r['modelo']} [Atual: {r['status']}]": r
+                    f"{r['placa']} â€” {r['marca']} {r['modelo']} [Atual: {r['status']}]": r
                     for _, r in df_estoque.iterrows()
                 }
                 col_s1, col_s2, col_s3 = st.columns([2.5, 1.5, 1])
-                carro_status_sel = col_s1.selectbox("Veículo", list(opcoes_status_rapido.keys()), key="sel_status_rapido")
+                carro_status_sel = col_s1.selectbox("VeÃ­culo", list(opcoes_status_rapido.keys()), key="sel_status_rapido")
                 r_status = opcoes_status_rapido[carro_status_sel]
                 idx_status_atual = lista_status.index(r_status["status"]) if r_status["status"] in lista_status else 1
                 novo_status = col_s2.selectbox("Novo Status", lista_status, index=idx_status_atual, key="novo_status_rapido")
@@ -961,12 +1078,12 @@ elif menu == "Estoque & Preparação":
                     st.rerun()
 
                 st.divider()
-                st.markdown("### ✏️ Editar Dados do Veículo")
+                st.markdown("### âœï¸ Editar Dados do VeÃ­culo")
                 opcoes_editar = {
-                    f"{r['placa']} — {r['marca']} {r['modelo']} ({r['ano_fab_mod']})": r
+                    f"{r['placa']} â€” {r['marca']} {r['modelo']} ({r['ano_fab_mod']})": r
                     for _, r in df_estoque.iterrows()
                 }
-                carro_edit_sel = st.selectbox("Selecione o veículo para editar", list(opcoes_editar.keys()), key="sel_carro_editar")
+                carro_edit_sel = st.selectbox("Selecione o veÃ­culo para editar", list(opcoes_editar.keys()), key="sel_carro_editar")
                 dados_edit = opcoes_editar[carro_edit_sel]
                 v_edit_id = int(dados_edit["id"])
 
@@ -990,19 +1107,19 @@ elif menu == "Estoque & Preparação":
                     e9, e10, e11, e12 = st.columns(4)
                     e_km = e9.number_input("KM Atual", min_value=0, step=1000, value=int(dados_edit["km"] or 0))
                     e_v_compra = e10.number_input("Valor Pago / Repasse (R$)", min_value=0.0, step=500.0, value=float(dados_edit["valor_compra"] or 0.0))
-                    e_v_venda = e11.number_input("Preço de Venda (R$)", min_value=0.0, step=500.0, value=float(dados_edit["valor_venda"] or 0.0))
+                    e_v_venda = e11.number_input("PreÃ§o de Venda (R$)", min_value=0.0, step=500.0, value=float(dados_edit["valor_venda"] or 0.0))
                     e_status = e12.selectbox("Status", lista_status, index=idx_status_edit)
 
-                    e_obs = st.text_area("Observações / Avaliação", value=str(dados_edit["observacoes_avaria"] or ""))
-                    e_foto = st.file_uploader("Trocar Foto do Veículo (opcional)", type=["jpg", "png", "jpeg"], key=f"foto_edit_{v_edit_id}")
+                    e_obs = st.text_area("ObservaÃ§Ãµes / AvaliaÃ§Ã£o", value=str(dados_edit["observacoes_avaria"] or ""))
+                    e_foto = st.file_uploader("Trocar Foto do VeÃ­culo (opcional)", type=["jpg", "png", "jpeg"], key=f"foto_edit_{v_edit_id}")
 
-                    if st.form_submit_button("💾 Salvar Alterações do Veículo"):
+                    if st.form_submit_button("ðŸ’¾ Salvar AlteraÃ§Ãµes do VeÃ­culo"):
                         if e_marca.strip() and e_modelo.strip() and e_placa:
                             novo_foto_path = dados_edit["foto_path"] or ""
+                            destino_msg = ""
                             if e_foto is not None:
-                                novo_foto_path = os.path.join(pasta_fotos, f"{e_placa}_{e_foto.name}")
-                                with open(novo_foto_path, "wb") as f:
-                                    f.write(e_foto.getbuffer())
+                                novo_foto_path, destino_foto = salvar_foto_veiculo(e_foto, e_placa, pasta_fotos, codigo_loja_atual)
+                                destino_msg = " na nuvem" if destino_foto == "nuvem" else " no disco local"
                             try:
                                 conn.execute(
                                     """
@@ -1032,46 +1149,45 @@ elif menu == "Estoque & Preparação":
                                     ),
                                 )
                                 conn.commit()
-                                st.success(f"Veículo {e_placa} atualizado com sucesso!")
+                                st.success(f"VeÃ­culo {e_placa} atualizado com sucesso{destino_msg}!")
                                 st.rerun()
                             except Exception as exc:
-                                st.error(f"Erro ao atualizar veículo: {exc}")
+                                st.error(f"Erro ao atualizar veÃ­culo: {exc}")
                         else:
-                            st.warning("Marca, Modelo e Placa são obrigatórios.")
+                            st.warning("Marca, Modelo e Placa sÃ£o obrigatÃ³rios.")
 
                 st.divider()
-                st.markdown("### 🗑️ Excluir Veículo")
-                carro_del_sel = st.selectbox("Selecione o veículo para excluir", list(opcoes_editar.keys()), key="sel_carro_excluir")
+                st.markdown("### ðŸ—‘ï¸ Excluir VeÃ­culo")
+                carro_del_sel = st.selectbox("Selecione o veÃ­culo para excluir", list(opcoes_editar.keys()), key="sel_carro_excluir")
                 dados_del = opcoes_editar[carro_del_sel]
                 v_del_id = int(dados_del["id"])
                 confirmar_del = st.checkbox(
-                    f"Confirmo a exclusão definitiva de {dados_del['marca']} {dados_del['modelo']} (Placa {dados_del['placa']}) e suas despesas vinculadas.",
+                    f"Confirmo a exclusÃ£o definitiva de {dados_del['marca']} {dados_del['modelo']} (Placa {dados_del['placa']}) e suas despesas vinculadas.",
                     key=f"chk_del_{v_del_id}",
                 )
-                if st.button("🗑️ Excluir Veículo Definitivamente", type="secondary", key=f"btn_del_{v_del_id}"):
+                if st.button("ðŸ—‘ï¸ Excluir VeÃ­culo Definitivamente", type="secondary", key=f"btn_del_{v_del_id}"):
                     if not confirmar_del:
-                        st.warning("Marque a caixa de confirmação antes de excluir.")
+                        st.warning("Marque a caixa de confirmaÃ§Ã£o antes de excluir.")
                     else:
                         tem_venda = conn.execute(
                             "SELECT COUNT(*) FROM vendas WHERE veiculo_vendido_id = ?",
                             (v_del_id,),
                         ).fetchone()[0]
                         if tem_venda > 0:
-                            st.error("Este veículo possui venda registrada no histórico e não pode ser excluído.")
+                            st.error("Este veÃ­culo possui venda registrada no histÃ³rico e nÃ£o pode ser excluÃ­do.")
                         else:
                             conn.execute("DELETE FROM despesas_veiculo WHERE veiculo_id = ?", (v_del_id,))
                             conn.execute("DELETE FROM veiculos WHERE id = ?", (v_del_id,))
                             conn.commit()
-                            st.success(f"Veículo placa {dados_del['placa']} excluído com sucesso.")
+                            st.success(f"VeÃ­culo placa {dados_del['placa']} excluÃ­do com sucesso.")
                             st.rerun()
 
-# --- 3. COMPRAR / CAPTAR CARRO (SOMENTE ADMIN) ---
 elif menu == "Comprar / Captar Carro":
     if not eh_admin:
         st.warning("Acesso restrito a Administradores.")
         st.stop()
 
-    st.subheader("Entrada de Veículo Usado")
+    st.subheader(f"Entrada de VeÃ­culo Usado â€” {nome_sistema_loja}")
     with st.form("form_entrada", clear_on_submit=True):
         c1, c2, c3, c4 = st.columns(4)
         origem = c1.selectbox("Modalidade", ["Compra Direta", "Consignado", "Troca"])
@@ -1088,20 +1204,20 @@ elif menu == "Comprar / Captar Carro":
         c9, c10, c11, c12 = st.columns(4)
         km = c9.number_input("KM Atual", min_value=0, step=1000)
         valor_compra = c10.number_input("Valor Pago / Repasse (R$)", min_value=0.0, step=500.0)
-        valor_venda = c11.number_input("Preço de Venda (R$)", min_value=0.0, step=500.0)
-        status_ini = c12.selectbox("Status Inicial", ["Em Preparação", "Disponível"])
+        valor_venda = c11.number_input("PreÃ§o de Venda (R$)", min_value=0.0, step=500.0)
+        status_ini = c12.selectbox("Status Inicial", ["Em PreparaÃ§Ã£o", "DisponÃ­vel"])
 
-        avarias = st.text_area("Observações / Avaliação")
-        foto = st.file_uploader("Foto do Veículo", type=["jpg", "png", "jpeg"])
+        avarias = st.text_area("ObservaÃ§Ãµes / AvaliaÃ§Ã£o")
+        foto = st.file_uploader("Foto do VeÃ­culo", type=["jpg", "png", "jpeg"])
 
-        submitted = st.form_submit_button("Salvar Veículo no Estoque")
+        submitted = st.form_submit_button("Salvar VeÃ­culo no Estoque")
         if submitted:
             if marca and modelo and placa:
                 foto_path = ""
+                destino_msg = ""
                 if foto:
-                    foto_path = os.path.join(pasta_fotos, f"{placa}_{foto.name}")
-                    with open(foto_path, "wb") as f:
-                        f.write(foto.getbuffer())
+                    foto_path, destino_foto = salvar_foto_veiculo(foto, placa, pasta_fotos, codigo_loja_atual)
+                    destino_msg = " (foto salva na nuvem)" if destino_foto == "nuvem" else " (foto salva localmente)"
                 try:
                     conn.execute(
                         """
@@ -1111,30 +1227,29 @@ elif menu == "Comprar / Captar Carro":
                         (origem, marca, modelo, ano, placa, renavam, chassi, cor, km, valor_compra, valor_venda, avarias, status_ini, foto_path),
                     )
                     conn.commit()
-                    st.success(f"Veículo {marca} {modelo} ({placa}) salvo com sucesso!")
+                    st.success(f"VeÃ­culo {marca} {modelo} ({placa}) salvo em {nome_sistema_loja}{destino_msg}!")
                 except Exception as e:
-                    st.error(f"Erro ao salvar (verifique se a placa já existe): {e}")
+                    st.error(f"Erro ao salvar (verifique se a placa jÃ¡ existe nesta loja): {e}")
             else:
                 st.warning("Preencha Marca, Modelo e Placa.")
 
-# --- 4. LANÇAR DESPESA NO CARRO (SOMENTE ADMIN) ---
-elif menu == "Lançar Despesa no Carro":
+elif menu == "LanÃ§ar Despesa no Carro":
     if not eh_admin:
         st.warning("Acesso restrito a Administradores.")
         st.stop()
 
-    st.subheader("Despesas por Veículo (Oficina / Documentação)")
+    st.subheader(f"Despesas por VeÃ­culo â€” {nome_sistema_loja}")
     carros = ler_df("SELECT id, placa, marca, modelo FROM veiculos WHERE status != 'Vendido'", conn)
     if carros.empty:
-        st.info("Cadastre um veículo primeiro para lançar despesas.")
+        st.info("Cadastre um veÃ­culo primeiro para lanÃ§ar despesas.")
     else:
         mapa_carros = {f"{r['placa']} - {r['marca']} {r['modelo']}": r["id"] for _, r in carros.iterrows()}
-        carro_escolhido = st.selectbox("Selecione o Veículo", list(mapa_carros.keys()))
+        carro_escolhido = st.selectbox("Selecione o VeÃ­culo", list(mapa_carros.keys()))
         v_id = int(mapa_carros[carro_escolhido])
 
         with st.form("form_despesa", clear_on_submit=True):
             c1, c2 = st.columns([3, 1])
-            desc = c1.text_input("Descrição do Serviço/Peça")
+            desc = c1.text_input("DescriÃ§Ã£o do ServiÃ§o/PeÃ§a")
             val = c2.number_input("Valor (R$)", min_value=0.0, step=50.0)
             if st.form_submit_button("Adicionar Despesa"):
                 if desc and val > 0:
@@ -1143,7 +1258,7 @@ elif menu == "Lançar Despesa no Carro":
                         (v_id, desc, val, str(date.today())),
                     )
                     conn.commit()
-                    st.success("Despesa lançada!")
+                    st.success("Despesa lanÃ§ada!")
 
         df_gastos = ler_df(
             f"SELECT data_gasto AS Data, descricao AS Servico, valor AS Valor FROM despesas_veiculo WHERE veiculo_id = {v_id}",
@@ -1151,15 +1266,14 @@ elif menu == "Lançar Despesa no Carro":
         )
         st.dataframe(df_gastos, use_container_width=True, hide_index=True)
 
-# --- 5. CLIENTES ---
 elif menu == "Clientes":
-    st.subheader("Cadastro de Clientes e Leads")
+    st.subheader(f"Cadastro de Clientes e Leads â€” {nome_sistema_loja}")
     with st.form("form_cli", clear_on_submit=True):
         c1, c2, c3 = st.columns(3)
         nome = c1.text_input("Nome Completo")
         cpf = c2.text_input("CPF / CNPJ")
         tel = c3.text_input("Telefone / WhatsApp")
-        end = st.text_input("Endereço Completo")
+        end = st.text_input("EndereÃ§o Completo")
         busca = st.text_input("Interesse de Compra")
 
         if st.form_submit_button("Salvar Cliente"):
@@ -1181,12 +1295,12 @@ elif menu == "Clientes":
         st.dataframe(df_clientes, use_container_width=True, hide_index=True)
 
         opcoes_clientes_edit = {
-            f"#{r['id']} — {r['nome']} ({r['telefone']})": r
+            f"#{r['id']} â€” {r['nome']} ({r['telefone']})": r
             for _, r in df_clientes.iterrows()
         }
 
         st.divider()
-        st.markdown("### ✏️ Editar Cliente")
+        st.markdown("### âœï¸ Editar Cliente")
         cli_edit_sel = st.selectbox("Selecione o cliente para editar", list(opcoes_clientes_edit.keys()), key="sel_cli_editar")
         dados_cli_edit = opcoes_clientes_edit[cli_edit_sel]
         c_edit_id = int(dados_cli_edit["id"])
@@ -1196,10 +1310,10 @@ elif menu == "Clientes":
             ce_nome = ce1.text_input("Nome Completo", value=str(dados_cli_edit["nome"] or ""))
             ce_cpf = ce2.text_input("CPF / CNPJ", value=str(dados_cli_edit["cpf_cnpj"] or ""))
             ce_tel = ce3.text_input("Telefone / WhatsApp", value=str(dados_cli_edit["telefone"] or ""))
-            ce_end = st.text_input("Endereço Completo", value=str(dados_cli_edit["endereco"] or ""))
+            ce_end = st.text_input("EndereÃ§o Completo", value=str(dados_cli_edit["endereco"] or ""))
             ce_busca = st.text_input("Interesse de Compra", value=str(dados_cli_edit["perfil_busca"] or ""))
 
-            if st.form_submit_button("💾 Salvar Alterações do Cliente"):
+            if st.form_submit_button("ðŸ’¾ Salvar AlteraÃ§Ãµes do Cliente"):
                 if ce_nome.strip() and ce_tel.strip():
                     conn.execute(
                         """
@@ -1213,45 +1327,44 @@ elif menu == "Clientes":
                     st.success(f"Cliente '{ce_nome.strip()}' atualizado!")
                     st.rerun()
                 else:
-                    st.warning("Nome e Telefone são obrigatórios.")
+                    st.warning("Nome e Telefone sÃ£o obrigatÃ³rios.")
 
         st.divider()
-        st.markdown("### 🗑️ Excluir Cliente")
+        st.markdown("### ðŸ—‘ï¸ Excluir Cliente")
         cli_del_sel = st.selectbox("Selecione o cliente para excluir", list(opcoes_clientes_edit.keys()), key="sel_cli_excluir")
         dados_cli_del = opcoes_clientes_edit[cli_del_sel]
         c_del_id = int(dados_cli_del["id"])
         confirmar_cli_del = st.checkbox(
-            f"Confirmo a exclusão do cliente {dados_cli_del['nome']} ({dados_cli_del['telefone']}).",
+            f"Confirmo a exclusÃ£o do cliente {dados_cli_del['nome']} ({dados_cli_del['telefone']}).",
             key=f"chk_del_cli_{c_del_id}",
         )
-        if st.button("🗑️ Excluir Cliente", type="secondary", key=f"btn_del_cli_{c_del_id}"):
+        if st.button("ðŸ—‘ï¸ Excluir Cliente", type="secondary", key=f"btn_del_cli_{c_del_id}"):
             if not confirmar_cli_del:
-                st.warning("Marque a caixa de confirmação antes de excluir.")
+                st.warning("Marque a caixa de confirmaÃ§Ã£o antes de excluir.")
             else:
                 tem_venda_cli = conn.execute(
                     "SELECT COUNT(*) FROM vendas WHERE cliente_id = ?",
                     (c_del_id,),
                 ).fetchone()[0]
                 if tem_venda_cli > 0:
-                    st.error("Este cliente possui venda registrada no histórico e não pode ser excluído.")
+                    st.error("Este cliente possui venda registrada no histÃ³rico e nÃ£o pode ser excluÃ­do.")
                 else:
                     conn.execute("DELETE FROM clientes WHERE id = ?", (c_del_id,))
                     conn.commit()
-                    st.success(f"Cliente '{dados_cli_del['nome']}' excluído com sucesso.")
+                    st.success(f"Cliente '{dados_cli_del['nome']}' excluÃ­do com sucesso.")
                     st.rerun()
 
-# --- 6. VENDER / TROCAR ---
 elif menu == "Vender / Trocar":
-    st.subheader("Fechamento de Venda, Contrato PDF e Nota Fiscal")
+    st.subheader(f"Fechamento de Venda, Contrato PDF e NF-e â€” {nome_sistema_loja}")
     query_disp = """
     SELECT v.*, COALESCE((SELECT SUM(valor) FROM despesas_veiculo d WHERE d.veiculo_id = v.id), 0) AS gastos_oficina
-    FROM veiculos v WHERE v.status IN ('Disponível', 'Reservado')
+    FROM veiculos v WHERE v.status IN ('DisponÃ­vel', 'Reservado')
     """
     veiculos_disp = ler_df(query_disp, conn)
     clientes_disp = ler_df("SELECT * FROM clientes", conn)
 
     if veiculos_disp.empty or clientes_disp.empty:
-        st.info("Para fechar uma venda, tenha ao menos 1 veículo disponível e 1 cliente cadastrado.")
+        st.info("Para fechar uma venda, tenha ao menos 1 veÃ­culo disponÃ­vel e 1 cliente cadastrado.")
     else:
         op_v = {
             f"{r['placa']} - {r['marca']} {r['modelo']} ({formatar_brl(r['valor_venda'])})": r
@@ -1259,7 +1372,7 @@ elif menu == "Vender / Trocar":
         }
         op_c = {f"{r['nome']} - {r['cpf_cnpj']}": r for _, r in clientes_disp.iterrows()}
 
-        v_sel = st.selectbox("Veículo Vendido", list(op_v.keys()))
+        v_sel = st.selectbox("VeÃ­culo Vendido", list(op_v.keys()))
         c_sel = st.selectbox("Comprador", list(op_c.keys()))
 
         v_dados = op_v[v_sel]
@@ -1270,8 +1383,8 @@ elif menu == "Vender / Trocar":
         forma_pgto = c2.selectbox(
             "Forma de Pagamento",
             [
-                "À Vista (PIX/TED)",
-                "Financiamento Bancário",
+                "Ã€ Vista (PIX/TED)",
+                "Financiamento BancÃ¡rio",
                 "Entrada + Financiamento",
                 "Troca + Volta",
                 "Troca + Financiamento",
@@ -1291,9 +1404,9 @@ elif menu == "Vender / Trocar":
         lucro_real = float(valor_final) - custo_total_carro
 
         if eh_admin:
-            st.info(f"**Custo Total:** {formatar_brl(custo_total_carro)} | **Lucro Líquido:** {formatar_brl(lucro_real)}")
+            st.info(f"**Custo Total:** {formatar_brl(custo_total_carro)} | **Lucro LÃ­quido:** {formatar_brl(lucro_real)}")
         else:
-            st.info(f"**Valor Final da Operação:** {formatar_brl(valor_final)}")
+            st.info(f"**Valor Final da OperaÃ§Ã£o:** {formatar_brl(valor_final)}")
 
         if st.button("Confirmar Venda, Contrato PDF e NF-e"):
             cur = conn.cursor()
@@ -1343,38 +1456,37 @@ elif menu == "Vender / Trocar":
             st.success("Venda registrada com sucesso!")
 
             with open(arquivo_pdf, "rb") as f:
-                st.download_button("📄 Baixar Contrato PDF", f, file_name=os.path.basename(arquivo_pdf), mime="application/pdf")
+                st.download_button("ðŸ“„ Baixar Contrato PDF", f, file_name=os.path.basename(arquivo_pdf), mime="application/pdf")
 
             if emitir_nfe_na_venda:
                 cfg_atual = buscar_config_fiscal(conn)
                 chave, protocolo, xml_path, pdf_danfe, resumo_ret = emitir_nota_para_venda(
-                    conn, cfg_atual, pacote_venda, venda_id_gerada
+                    conn, cfg_atual, pacote_venda, venda_id_gerada, codigo_loja_atual
                 )
                 st.info(f"**NF-e:** `{chave}` | **Protocolo:** `{protocolo}` | {resumo_ret}")
                 col_d1, col_d2 = st.columns(2)
                 with open(pdf_danfe, "rb") as f_pdf:
                     col_d1.download_button(
-                        "🧾 Baixar DANFE (PDF)",
+                        "ðŸ§¾ Baixar DANFE (PDF)",
                         f_pdf,
                         file_name=os.path.basename(pdf_danfe),
                         mime="application/pdf",
                     )
                 with open(xml_path, "rb") as f_xml:
                     col_d2.download_button(
-                        "📥 Baixar XML da NF-e",
+                        "ðŸ“¥ Baixar XML da NF-e",
                         f_xml,
                         file_name=os.path.basename(xml_path),
                         mime="application/xml",
                     )
 
-# --- 7. NOTA FISCAL (NF-E) (SOMENTE ADMIN) ---
 elif menu == "Nota Fiscal (NF-e)":
     if not eh_admin:
         st.warning("Acesso restrito a Administradores.")
         st.stop()
 
-    st.subheader("Configuração Fiscal e Emissão Direta via Python (NF-e 4.00)")
-    st.caption(f"Arquivos XML e DANFE salvos em: `{obter_pasta_notas()}`")
+    st.subheader(f"ConfiguraÃ§Ã£o Fiscal e NF-e 4.00 â€” {nome_sistema_loja}")
+    st.caption(f"Arquivos XML e DANFE salvos em: `{obter_pasta_notas(codigo_loja_atual)}`")
 
     pfx_ok, pfx_msg = inspecionar_certificado_pfx(
         cfg_fiscal.get("certificado_pfx_path") or "",
@@ -1388,32 +1500,32 @@ elif menu == "Nota Fiscal (NF-e)":
     with st.form("form_config_fiscal"):
         st.markdown("#### Dados da Empresa Emitente")
         f1, f2, f3 = st.columns(3)
-        razao = f1.text_input("Razão Social", value=str(cfg_fiscal.get("razao_social") or ""))
+        razao = f1.text_input("RazÃ£o Social", value=str(cfg_fiscal.get("razao_social") or ""))
         fantasia = f2.text_input("Nome Fantasia", value=str(cfg_fiscal.get("nome_fantasia") or ""))
         cnpj_emp = f3.text_input("CNPJ", value=str(cfg_fiscal.get("cnpj") or ""))
 
         f4, f5, f6, f7, f8 = st.columns(5)
-        ie_emp = f4.text_input("Inscrição Estadual (IE)", value=str(cfg_fiscal.get("ie") or ""))
+        ie_emp = f4.text_input("InscriÃ§Ã£o Estadual (IE)", value=str(cfg_fiscal.get("ie") or ""))
         uf_emp = f5.text_input("UF", value=str(cfg_fiscal.get("uf") or "RN")).upper().strip()
-        cmun_emp = f6.text_input("Cód. Município IBGE", value=str(cfg_fiscal.get("codigo_mun") or "2408102"))
-        mun_emp = f7.text_input("Município", value=str(cfg_fiscal.get("municipio") or "Natal"))
+        cmun_emp = f6.text_input("CÃ³d. MunicÃ­pio IBGE", value=str(cfg_fiscal.get("codigo_mun") or "2408102"))
+        mun_emp = f7.text_input("MunicÃ­pio", value=str(cfg_fiscal.get("municipio") or "Natal"))
         regime_emp = f8.selectbox(
-            "Regime Tributário",
+            "Regime TributÃ¡rio",
             ["Simples Nacional", "Lucro Presumido", "Lucro Real"],
             index=["Simples Nacional", "Lucro Presumido", "Lucro Real"].index(cfg_fiscal.get("regime_tributario"))
             if cfg_fiscal.get("regime_tributario") in ["Simples Nacional", "Lucro Presumido", "Lucro Real"]
             else 0,
         )
 
-        end_emp = st.text_input("Endereço Completo da Loja", value=str(cfg_fiscal.get("endereco") or ""))
+        end_emp = st.text_input("EndereÃ§o Completo da Loja", value=str(cfg_fiscal.get("endereco") or ""))
 
-        st.markdown("#### Parâmetros Fiscais de Veículo Usado e Numeração")
+        st.markdown("#### ParÃ¢metros Fiscais de VeÃ­culo Usado e NumeraÃ§Ã£o")
         p1, p2, p3, p4, p5 = st.columns(5)
-        cfop_val = p1.text_input("CFOP Padrão", value=str(cfg_fiscal.get("cfop_padrao") or "5102"))
-        ncm_val = p2.text_input("NCM Veículo", value=str(cfg_fiscal.get("ncm_padrao") or "87032310"))
+        cfop_val = p1.text_input("CFOP PadrÃ£o", value=str(cfg_fiscal.get("cfop_padrao") or "5102"))
+        ncm_val = p2.text_input("NCM VeÃ­culo", value=str(cfg_fiscal.get("ncm_padrao") or "87032310"))
         cst_val = p3.text_input("CSOSN / CST", value=str(cfg_fiscal.get("csosn_cst") or "102"))
-        serie_val = p4.number_input("Série NF-e", min_value=1, max_value=999, value=int(cfg_fiscal.get("serie_nfe") or 1))
-        prox_num_val = p5.number_input("Próximo Número", min_value=1, value=int(cfg_fiscal.get("proximo_numero") or 1))
+        serie_val = p4.number_input("SÃ©rie NF-e", min_value=1, max_value=999, value=int(cfg_fiscal.get("serie_nfe") or 1))
+        prox_num_val = p5.number_input("PrÃ³ximo NÃºmero", min_value=1, value=int(cfg_fiscal.get("proximo_numero") or 1))
 
         st.markdown("#### Certificado Digital A1 (.pfx), Ambiente e Endpoint SEFAZ")
         a1, a2, a3 = st.columns(3)
@@ -1426,11 +1538,11 @@ elif menu == "Nota Fiscal (NF-e)":
         pfx_senha_val = a3.text_input("Senha do Certificado", type="password", value=str(cfg_fiscal.get("certificado_senha") or ""))
 
         url_sefaz_val = st.text_input(
-            "URL SOAP SEFAZ NFeAutorizacao4 (opcional — deixa vazio para usar padrão da UF)",
+            "URL SOAP SEFAZ NFeAutorizacao4 (opcional â€” deixa vazio para usar padrÃ£o da UF)",
             value=str(cfg_fiscal.get("url_sefaz_custom") or ""),
         )
 
-        if st.form_submit_button("💾 Salvar Configuração Fiscal"):
+        if st.form_submit_button("ðŸ’¾ Salvar ConfiguraÃ§Ã£o Fiscal"):
             conn.execute(
                 """
                 UPDATE config_fiscal
@@ -1463,11 +1575,11 @@ elif menu == "Nota Fiscal (NF-e)":
                 ),
             )
             conn.commit()
-            st.success("Configurações fiscais salvas!")
+            st.success("ConfiguraÃ§Ãµes fiscais salvas!")
             st.rerun()
 
     st.divider()
-    st.markdown("### 🧾 Emitir / Transmitir NF-e de Venda Registrada")
+    st.markdown("### ðŸ§¾ Emitir / Transmitir NF-e de Venda Registrada")
     vendas_nfe = ler_df(
         """
         SELECT vd.id AS venda_id, vd.data_venda, vd.valor_venda_final, vd.forma_pagamento,
@@ -1484,12 +1596,12 @@ elif menu == "Nota Fiscal (NF-e)":
         st.info("Nenhuma venda registrada ainda para emitir NF-e.")
     else:
         mapa_vnfe = {
-            f"Venda #{r['venda_id']} — {r['placa']} ({r['marca']} {r['modelo']}) | Cliente: {r['cliente_nome']} | {formatar_brl(r['valor_venda_final'])}": r
+            f"Venda #{r['venda_id']} â€” {r['placa']} ({r['marca']} {r['modelo']}) | Cliente: {r['cliente_nome']} | {formatar_brl(r['valor_venda_final'])}": r
             for _, r in vendas_nfe.iterrows()
         }
         escolha_vnfe = st.selectbox("Selecione a venda", list(mapa_vnfe.keys()))
         rv = mapa_vnfe[escolha_vnfe]
-        if st.button("🧾 Emitir / Transmitir NF-e (XML + DANFE PDF) para Esta Venda"):
+        if st.button("ðŸ§¾ Emitir / Transmitir NF-e (XML + DANFE PDF) para Esta Venda"):
             cfg_atual = buscar_config_fiscal(conn)
             pacote = {
                 "veiculo_id": int(rv["veiculo_id"]),
@@ -1510,23 +1622,23 @@ elif menu == "Nota Fiscal (NF-e)":
                 "forma_pgto": rv["forma_pagamento"],
             }
             chave, protocolo, xml_path, pdf_danfe, resumo_ret = emitir_nota_para_venda(
-                conn, cfg_atual, pacote, int(rv["venda_id"])
+                conn, cfg_atual, pacote, int(rv["venda_id"]), codigo_loja_atual
             )
             st.info(f"**NF-e:** `{chave}` | **Protocolo:** `{protocolo}` | {resumo_ret}")
             col_a1, col_a2 = st.columns(2)
             with open(pdf_danfe, "rb") as f_p:
-                col_a1.download_button("📄 Baixar DANFE (PDF)", f_p, file_name=os.path.basename(pdf_danfe), mime="application/pdf")
+                col_a1.download_button("ðŸ“„ Baixar DANFE (PDF)", f_p, file_name=os.path.basename(pdf_danfe), mime="application/pdf")
             with open(xml_path, "rb") as f_x:
-                col_a2.download_button("📥 Baixar XML da NF-e", f_x, file_name=os.path.basename(xml_path), mime="application/xml")
+                col_a2.download_button("ðŸ“¥ Baixar XML da NF-e", f_x, file_name=os.path.basename(xml_path), mime="application/xml")
 
     st.divider()
-    st.markdown("### 📋 Histórico de Notas Fiscais")
+    st.markdown("### ðŸ“‹ HistÃ³rico de Notas Fiscais")
     df_notas = ler_df(
         "SELECT id, data_emissao, numero_nfe, serie, ambiente, cfop, ncm, valor_total, chave_acesso, protocolo, status, observacoes FROM notas_fiscais ORDER BY id DESC",
         conn,
     )
     if df_notas.empty:
-        st.caption("Nenhuma nota fiscal emitida até o momento.")
+        st.caption("Nenhuma nota fiscal emitida atÃ© o momento.")
     else:
         st.dataframe(
             df_notas[["id", "data_emissao", "numero_nfe", "serie", "ambiente", "cfop", "ncm", "valor_total", "chave_acesso", "protocolo", "status", "observacoes"]],
@@ -1534,60 +1646,202 @@ elif menu == "Nota Fiscal (NF-e)":
             hide_index=True,
         )
 
-# --- 8. USUÁRIOS & PERMISSÕES (SOMENTE ADMIN) ---
-elif menu == "Usuários & Permissões":
+elif menu == "Lojas & Bancos":
     if not eh_admin:
         st.warning("Acesso restrito a Administradores.")
         st.stop()
 
-    st.subheader("Gestão de Usuários (Administradores e Vendedores)")
+    st.subheader("Criar Lojas, Bancos de Dados Separados e Nomes do Sistema")
+    st.caption("Cada loja pode ter seu prÃ³prio nome de sistema, WhatsApp e banco de dados PostgreSQL (`db_url`) separado.")
 
-    with st.form("form_novo_usuario", clear_on_submit=True):
-        u1, u2, u3, u4 = st.columns(4)
-        nome_u = u1.text_input("Nome Completo")
-        login_u = u2.text_input("Usuário de Login").strip().lower()
-        senha_u = u3.text_input("Senha Inicial", type="password")
-        perfil_u = u4.selectbox("Perfil", ["vendedor", "admin"])
+    conn_m = conectar_mestre()
+    todas_lojas = listar_lojas(apenas_ativas=False)
 
-        if st.form_submit_button("Criar Usuário"):
-            if nome_u.strip() and login_u and len(senha_u) >= 4:
+    with st.form("form_nova_loja", clear_on_submit=True):
+        st.markdown("#### âž• Criar Nova Loja")
+        nl1, nl2, nl3 = st.columns(3)
+        nl_nome_sistema = nl1.text_input("Nome do Sistema da Loja (Ex: Auto Center Sul)")
+        nl_codigo = nl2.text_input("CÃ³digo / Identificador (Ex: loja_sul)")
+        nl_whats = nl3.text_input("WhatsApp da Loja (Ex: (84) 98803-3455)")
+
+        nl4, nl5 = st.columns([3, 1])
+        nl_db_url = nl4.text_input("URL do Banco de Dados Separado desta Loja (postgresql://... â€” opcional)")
+        nl_ativa = nl5.selectbox("Status Inicial", ["Ativa", "Inativa"])
+
+        nl_subtitulo = st.text_input("SubtÃ­tulo / Slogan exibido no topo do sistema (opcional)")
+
+        if st.form_submit_button("Criar Loja e Inicializar Banco"):
+            cod_final = sanitizar_codigo_loja(nl_codigo or nl_nome_sistema)
+            nome_final = (nl_nome_sistema or "").strip()
+            if not nome_final:
+                st.warning("Informe o Nome do Sistema da Loja.")
+            else:
                 try:
-                    conn.execute(
-                        "INSERT INTO usuarios (nome, usuario, senha_hash, perfil, ativo) VALUES (?, ?, ?, ?, 1)",
-                        (nome_u.strip(), login_u, hash_senha(senha_u), perfil_u),
+                    conn_m.execute(
+                        """
+                        INSERT INTO lojas (codigo_loja, nome_sistema, subtitulo, whatsapp_contato, db_url, ativa)
+                        VALUES (?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            cod_final,
+                            nome_final,
+                            (nl_subtitulo or "").strip(),
+                            (nl_whats or "").strip(),
+                            (nl_db_url or "").strip(),
+                            1 if nl_ativa == "Ativa" else 0,
+                        ),
                     )
-                    conn.commit()
-                    st.success(f"Usuário @{login_u} ({perfil_u}) criado com sucesso!")
+                    conn_m.commit()
+                    nova_loja_obj = {
+                        "codigo_loja": cod_final,
+                        "nome_sistema": nome_final,
+                        "db_url": (nl_db_url or "").strip(),
+                    }
+                    criar_tabelas_loja(nova_loja_obj)
+                    c_nova = conectar_loja(nova_loja_obj)
+                    inicializar_tabelas_fiscais(c_nova, nova_loja_obj)
+                    c_nova.close()
+                    st.success(f"Loja '{nome_final}' ({cod_final}) criada e banco inicializado!")
                     st.rerun()
                 except Exception as exc:
-                    st.error(f"Erro ao criar usuário (verifique se o login já existe): {exc}")
+                    st.error(f"Erro ao criar loja (verifique se o cÃ³digo jÃ¡ existe ou se a URL do banco estÃ¡ vÃ¡lida): {exc}")
+
+    st.divider()
+    st.markdown("### ðŸ“‹ Lojas Cadastradas")
+    if todas_lojas:
+        df_lojas_view = pd.DataFrame([
+            {
+                "id": l["id"],
+                "codigo_loja": l["codigo_loja"],
+                "nome_sistema": l["nome_sistema"],
+                "whatsapp": l["whatsapp_contato"],
+                "banco_separado": "Sim (PostgreSQL)" if l["db_url"] else "Local / Isolado",
+                "ativa": "Ativa" if l["ativa"] else "Inativa",
+            }
+            for l in todas_lojas
+        ])
+        st.dataframe(df_lojas_view, use_container_width=True, hide_index=True)
+
+        st.markdown("### âœï¸ Editar Nome do Sistema, WhatsApp ou Banco da Loja")
+        mapa_ed_loja = {f"#{l['id']} â€” {l['nome_sistema']} ({l['codigo_loja']})": l for l in todas_lojas}
+        sel_ed_loja = st.selectbox("Selecione a loja para editar", list(mapa_ed_loja.keys()), key="sel_ed_loja")
+        l_ed = mapa_ed_loja[sel_ed_loja]
+
+        with st.form(f"form_editar_loja_{l_ed['id']}"):
+            el1, el2, el3 = st.columns(3)
+            el_nome = el1.text_input("Nome do Sistema", value=l_ed["nome_sistema"])
+            el_whats = el2.text_input("WhatsApp da Loja", value=l_ed["whatsapp_contato"])
+            el_ativa = el3.selectbox("SituaÃ§Ã£o", ["Ativa", "Inativa"], index=0 if l_ed["ativa"] else 1)
+
+            el_sub = st.text_input("SubtÃ­tulo do Sistema", value=l_ed["subtitulo"])
+            el_db = st.text_input("URL do Banco de Dados Separado (postgresql://...)", value=l_ed["db_url"])
+
+            col_b1, col_b2 = st.columns(2)
+            salvar_loja = col_b1.form_submit_button("ðŸ’¾ Salvar AlteraÃ§Ãµes da Loja")
+            ativar_e_entrar = col_b2.form_submit_button("âš¡ Salvar e Abrir Esta Loja Agora")
+
+            if salvar_loja or ativar_e_entrar:
+                if not el_nome.strip():
+                    st.warning("O Nome do Sistema nÃ£o pode ficar vazio.")
+                else:
+                    try:
+                        conn_m.execute(
+                            """
+                            UPDATE lojas
+                            SET nome_sistema = ?, subtitulo = ?, whatsapp_contato = ?, db_url = ?, ativa = ?
+                            WHERE id = ?
+                            """,
+                            (
+                                el_nome.strip(),
+                                el_sub.strip(),
+                                el_whats.strip(),
+                                el_db.strip(),
+                                1 if el_ativa == "Ativa" else 0,
+                                int(l_ed["id"]),
+                            ),
+                        )
+                        conn_m.commit()
+                        loja_pos_edit = {
+                            "id": int(l_ed["id"]),
+                            "codigo_loja": l_ed["codigo_loja"],
+                            "nome_sistema": el_nome.strip(),
+                            "db_url": el_db.strip(),
+                        }
+                        criar_tabelas_loja(loja_pos_edit)
+                        c_pos = conectar_loja(loja_pos_edit)
+                        inicializar_tabelas_fiscais(c_pos, loja_pos_edit)
+                        c_pos.close()
+                        if ativar_e_entrar:
+                            st.session_state["loja_ativa_id"] = int(l_ed["id"])
+                        st.success(f"Loja '{el_nome.strip()}' atualizada com sucesso!")
+                        st.rerun()
+                    except Exception as exc:
+                        st.error(f"Erro ao salvar loja: {exc}")
+
+    conn_m.close()
+
+elif menu == "UsuÃ¡rios & PermissÃµes":
+    if not eh_admin:
+        st.warning("Acesso restrito a Administradores.")
+        st.stop()
+
+    st.subheader("GestÃ£o de UsuÃ¡rios por Loja")
+    conn_m = conectar_mestre()
+    todas_lojas_u = listar_lojas(apenas_ativas=False)
+    mapa_id_nome_loja = {int(l["id"]): f"{l['nome_sistema']} ({l['codigo_loja']})" for l in todas_lojas_u}
+    opcoes_loja_u = {f"{l['nome_sistema']} ({l['codigo_loja']})": int(l["id"]) for l in todas_lojas_u}
+    labels_loja_u = list(opcoes_loja_u.keys())
+
+    with st.form("form_novo_usuario", clear_on_submit=True):
+        u1, u2, u3, u4, u5 = st.columns(5)
+        nome_u = u1.text_input("Nome Completo")
+        login_u = u2.text_input("UsuÃ¡rio de Login").strip().lower()
+        senha_u = u3.text_input("Senha Inicial", type="password")
+        perfil_u = u4.selectbox("Perfil", ["vendedor", "admin"])
+        loja_u_label = u5.selectbox("Loja Vinculada", labels_loja_u)
+
+        if st.form_submit_button("Criar UsuÃ¡rio"):
+            if nome_u.strip() and login_u and len(senha_u) >= 4:
+                try:
+                    conn_m.execute(
+                        "INSERT INTO usuarios (nome, usuario, senha_hash, perfil, ativo, loja_id) VALUES (?, ?, ?, ?, 1, ?)",
+                        (nome_u.strip(), login_u, hash_senha(senha_u), perfil_u, opcoes_loja_u[loja_u_label]),
+                    )
+                    conn_m.commit()
+                    st.success(f"UsuÃ¡rio @{login_u} ({perfil_u}) criado com sucesso!")
+                    st.rerun()
+                except Exception as exc:
+                    st.error(f"Erro ao criar usuÃ¡rio (verifique se o login jÃ¡ existe): {exc}")
             else:
                 st.warning("Preencha nome, login e uma senha com pelo menos 4 caracteres.")
 
     df_usuarios = ler_df(
-        "SELECT id, nome, usuario, perfil, ativo FROM usuarios ORDER BY id ASC",
-        conn,
+        "SELECT id, nome, usuario, perfil, ativo, loja_id FROM usuarios ORDER BY id ASC",
+        conn_m,
     )
 
     if df_usuarios.empty:
-        st.info("Nenhum usuário cadastrado.")
+        st.info("Nenhum usuÃ¡rio cadastrado.")
     else:
         df_usuarios["status_conta"] = df_usuarios["ativo"].map({1: "Ativo", 0: "Inativo"})
+        df_usuarios["loja_nome"] = df_usuarios["loja_id"].map(
+            lambda x: mapa_id_nome_loja.get(int(x), "PadrÃ£o") if pd.notna(x) else "PadrÃ£o"
+        )
         st.dataframe(
-            df_usuarios[["id", "nome", "usuario", "perfil", "status_conta"]],
+            df_usuarios[["id", "nome", "usuario", "perfil", "loja_nome", "status_conta"]],
             use_container_width=True,
             hide_index=True,
         )
 
         opcoes_usuarios = {
-            f"#{r['id']} — {r['nome']} (@{r['usuario']} | {r['perfil']} | {r['status_conta']})": r
+            f"#{r['id']} â€” {r['nome']} (@{r['usuario']} | {r['perfil']} | {r['status_conta']})": r
             for _, r in df_usuarios.iterrows()
         }
 
         st.divider()
-        st.markdown("### ✏️ Editar Usuário")
+        st.markdown("### âœï¸ Editar UsuÃ¡rio")
         user_edit_label = st.selectbox(
-            "Selecione o usuário para editar",
+            "Selecione o usuÃ¡rio para editar",
             list(opcoes_usuarios.keys()),
             key="sel_usuario_editar",
         )
@@ -1597,60 +1851,67 @@ elif menu == "Usuários & Permissões":
         perfis_lista = ["vendedor", "admin"]
         idx_perfil_u = perfis_lista.index(dados_u_edit["perfil"]) if dados_u_edit["perfil"] in perfis_lista else 0
         idx_ativo_u = 0 if int(dados_u_edit["ativo"]) == 1 else 1
+        loja_id_u = int(dados_u_edit["loja_id"]) if pd.notna(dados_u_edit["loja_id"]) else todas_lojas_u[0]["id"]
+        label_loja_u_atual = mapa_id_nome_loja.get(loja_id_u, labels_loja_u[0])
+        idx_loja_u = labels_loja_u.index(label_loja_u_atual) if label_loja_u_atual in labels_loja_u else 0
 
         with st.form(f"form_editar_usuario_{u_edit_id}"):
             eu1, eu2, eu3 = st.columns(3)
             eu_nome = eu1.text_input("Nome Completo", value=str(dados_u_edit["nome"] or ""))
-            eu_login = eu2.text_input("Usuário de Login", value=str(dados_u_edit["usuario"] or "")).strip().lower()
+            eu_login = eu2.text_input("UsuÃ¡rio de Login", value=str(dados_u_edit["usuario"] or "")).strip().lower()
             eu_nova_senha = eu3.text_input("Nova Senha (deixe em branco para manter)", type="password")
 
-            eu4, eu5 = st.columns(2)
+            eu4, eu5, eu6 = st.columns(3)
             eu_perfil = eu4.selectbox("Perfil", perfis_lista, index=idx_perfil_u)
-            eu_situacao = eu5.selectbox("Situação", ["Ativo", "Inativo"], index=idx_ativo_u)
+            eu_situacao = eu5.selectbox("SituaÃ§Ã£o", ["Ativo", "Inativo"], index=idx_ativo_u)
+            eu_loja = eu6.selectbox("Loja Vinculada", labels_loja_u, index=idx_loja_u)
 
-            if st.form_submit_button("💾 Salvar Alterações do Usuário"):
+            if st.form_submit_button("ðŸ’¾ Salvar AlteraÃ§Ãµes do UsuÃ¡rio"):
                 if not eu_nome.strip() or not eu_login:
-                    st.warning("Nome e Usuário de Login são obrigatórios.")
+                    st.warning("Nome e UsuÃ¡rio de Login sÃ£o obrigatÃ³rios.")
                 elif eu_nova_senha and len(eu_nova_senha) < 4:
                     st.warning("A nova senha deve ter pelo menos 4 caracteres.")
                 elif dados_u_edit["usuario"] == usuario_atual["usuario"] and eu_situacao == "Inativo":
-                    st.error("Você não pode desativar o próprio usuário enquanto está logado.")
+                    st.error("VocÃª nÃ£o pode desativar o prÃ³prio usuÃ¡rio enquanto estÃ¡ logado.")
                 elif dados_u_edit["usuario"] == usuario_atual["usuario"] and eu_perfil != "admin":
-                    st.error("Você não pode remover seu próprio perfil de administrador enquanto está logado.")
+                    st.error("VocÃª nÃ£o pode remover seu prÃ³prio perfil de administrador enquanto estÃ¡ logado.")
                 else:
                     ativo_int = 1 if eu_situacao == "Ativo" else 0
+                    nova_loja_u_id = opcoes_loja_u[eu_loja]
                     try:
                         if eu_nova_senha:
-                            conn.execute(
+                            conn_m.execute(
                                 """
                                 UPDATE usuarios
-                                SET nome = ?, usuario = ?, senha_hash = ?, perfil = ?, ativo = ?
+                                SET nome = ?, usuario = ?, senha_hash = ?, perfil = ?, ativo = ?, loja_id = ?
                                 WHERE id = ?
                                 """,
-                                (eu_nome.strip(), eu_login, hash_senha(eu_nova_senha), eu_perfil, ativo_int, u_edit_id),
+                                (eu_nome.strip(), eu_login, hash_senha(eu_nova_senha), eu_perfil, ativo_int, nova_loja_u_id, u_edit_id),
                             )
                         else:
-                            conn.execute(
+                            conn_m.execute(
                                 """
                                 UPDATE usuarios
-                                SET nome = ?, usuario = ?, perfil = ?, ativo = ?
+                                SET nome = ?, usuario = ?, perfil = ?, ativo = ?, loja_id = ?
                                 WHERE id = ?
                                 """,
-                                (eu_nome.strip(), eu_login, eu_perfil, ativo_int, u_edit_id),
+                                (eu_nome.strip(), eu_login, eu_perfil, ativo_int, nova_loja_u_id, u_edit_id),
                             )
-                        conn.commit()
+                        conn_m.commit()
                         if dados_u_edit["usuario"] == usuario_atual["usuario"]:
                             st.session_state["usuario_logado"]["nome"] = eu_nome.strip()
                             st.session_state["usuario_logado"]["usuario"] = eu_login
-                        st.success(f"Usuário @{eu_login} atualizado com sucesso!")
+                            st.session_state["usuario_logado"]["loja_id"] = nova_loja_u_id
+                            st.session_state["loja_ativa_id"] = nova_loja_u_id
+                        st.success(f"UsuÃ¡rio @{eu_login} atualizado com sucesso!")
                         st.rerun()
                     except Exception as exc:
-                        st.error(f"Erro ao atualizar usuário (verifique se o login já existe): {exc}")
+                        st.error(f"Erro ao atualizar usuÃ¡rio (verifique se o login jÃ¡ existe): {exc}")
 
         st.divider()
-        st.markdown("### 🗑️ Excluir Usuário")
+        st.markdown("### ðŸ—‘ï¸ Excluir UsuÃ¡rio")
         user_del_label = st.selectbox(
-            "Selecione o usuário para excluir",
+            "Selecione o usuÃ¡rio para excluir",
             list(opcoes_usuarios.keys()),
             key="sel_usuario_excluir",
         )
@@ -1658,23 +1919,25 @@ elif menu == "Usuários & Permissões":
         u_del_id = int(dados_u_del["id"])
 
         confirmar_u_del = st.checkbox(
-            f"Confirmo a exclusão definitiva do usuário {dados_u_del['nome']} (@{dados_u_del['usuario']}).",
+            f"Confirmo a exclusÃ£o definitiva do usuÃ¡rio {dados_u_del['nome']} (@{dados_u_del['usuario']}).",
             key=f"chk_del_user_{u_del_id}",
         )
 
-        if st.button("🗑️ Excluir Usuário Definitivamente", type="secondary", key=f"btn_del_user_{u_del_id}"):
+        if st.button("ðŸ—‘ï¸ Excluir UsuÃ¡rio Definitivamente", type="secondary", key=f"btn_del_user_{u_del_id}"):
             if not confirmar_u_del:
-                st.warning("Marque a caixa de confirmação antes de excluir.")
+                st.warning("Marque a caixa de confirmaÃ§Ã£o antes de excluir.")
             elif dados_u_del["usuario"] == usuario_atual["usuario"]:
-                st.error("Você não pode excluir o próprio usuário que está logado no momento.")
+                st.error("VocÃª nÃ£o pode excluir o prÃ³prio usuÃ¡rio que estÃ¡ logado no momento.")
             else:
-                total_admins_ativos = conn.execute(
+                total_admins_ativos = conn_m.execute(
                     "SELECT COUNT(*) FROM usuarios WHERE perfil = 'admin' AND ativo = 1"
                 ).fetchone()[0]
                 if dados_u_del["perfil"] == "admin" and int(dados_u_del["ativo"]) == 1 and total_admins_ativos <= 1:
-                    st.error("Não é possível excluir o único administrador ativo do sistema.")
+                    st.error("NÃ£o Ã© possÃ­vel excluir o Ãºnico administrador ativo do sistema.")
                 else:
-                    conn.execute("DELETE FROM usuarios WHERE id = ?", (u_del_id,))
-                    conn.commit()
-                    st.success(f"Usuário @{dados_u_del['usuario']} excluído com sucesso!")
+                    conn_m.execute("DELETE FROM usuarios WHERE id = ?", (u_del_id,))
+                    conn_m.commit()
+                    st.success(f"UsuÃ¡rio @{dados_u_del['usuario']} excluÃ­do com sucesso!")
                     st.rerun()
+
+    conn_m.close()
