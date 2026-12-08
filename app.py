@@ -1,5 +1,4 @@
 import hashlib
-import json
 import os
 from datetime import datetime
 from io import BytesIO
@@ -38,12 +37,6 @@ except ImportError:
         buf = BytesIO()
         buf.write(("\n".join(linhas) + "\n").encode("utf-8", "replace"))
         return buf.getvalue()
-
-try:
-    import database as db_mod
-except Exception:
-    db_mod = None
-
 
 BASE_DIR = Path(__file__).resolve().parent
 DATA_DIR = Path(os.environ.get("REVENDA_DATA_DIR", str(BASE_DIR / "data")))
@@ -87,87 +80,73 @@ def get_store_conn(loja: dict):
 
 def init_master_db():
     conn = get_master_conn()
-    cur = conn.cursor()
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS lojas (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            codigo TEXT UNIQUE NOT NULL,
-            nome_sistema TEXT NOT NULL,
-            cnpj TEXT DEFAULT '',
-            telefone TEXT DEFAULT '',
-            cidade TEXT DEFAULT '',
-            db_url TEXT DEFAULT '',
-            ativa INTEGER DEFAULT 1,
-            criado_em TEXT NOT NULL
+    try:
+        cur = conn.cursor()
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS lojas (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                codigo TEXT UNIQUE NOT NULL,
+                nome_sistema TEXT NOT NULL,
+                cnpj TEXT DEFAULT '',
+                telefone TEXT DEFAULT '',
+                cidade TEXT DEFAULT '',
+                db_url TEXT DEFAULT '',
+                ativa INTEGER DEFAULT 1,
+                criado_em TEXT NOT NULL
+            )
+            """
         )
-        """
-    )
-    cur.execute(
-        """
-        CREATE TABLE IF NOT EXISTS usuarios (
-            id INTEGER PRIMARY KEY AUTOINCREMENT,
-            username TEXT UNIQUE NOT NULL,
-            nome_completo TEXT NOT NULL,
-            senha_hash TEXT NOT NULL,
-            perfil TEXT NOT NULL DEFAULT 'vendedor',
-            loja_id INTEGER,
-            ativo INTEGER DEFAULT 1
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS usuarios (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                username TEXT UNIQUE NOT NULL,
+                nome_completo TEXT NOT NULL,
+                senha_hash TEXT NOT NULL,
+                perfil TEXT NOT NULL DEFAULT 'vendedor',
+                loja_id INTEGER,
+                ativo INTEGER DEFAULT 1
+            )
+            """
         )
-        """
-    )
 
-    cur.execute("SELECT COUNT(*) AS total FROM lojas")
-    total_lojas = cur.fetchone()["total"]
-    if total_lojas == 0:
-        secret_url = ""
-        try:
-            if "DATABASE_URL" in st.secrets:
-                secret_url = str(st.secrets["DATABASE_URL"]).strip()
-        except Exception:
+        cur.execute("SELECT COUNT(*) AS total FROM lojas")
+        if cur.fetchone()["total"] == 0:
             secret_url = ""
-        cur.execute(
-            """
-            INSERT INTO lojas (codigo, nome_sistema, cnpj, telefone, cidade, db_url, ativa, criado_em)
-            VALUES (?, ?, ?, ?, ?, ?, 1, ?)
-            """,
-            (
-                "matriz",
-                "Revenda Pro - Matriz",
-                "",
-                "",
-                "",
-                secret_url,
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            ),
-        )
+            try:
+                if "DATABASE_URL" in st.secrets:
+                    secret_url = str(st.secrets["DATABASE_URL"]).strip()
+            except Exception:
+                secret_url = ""
+            cur.execute(
+                """
+                INSERT INTO lojas (codigo, nome_sistema, cnpj, telefone, cidade, db_url, ativa, criado_em)
+                VALUES (?, ?, ?, ?, ?, ?, 1, ?)
+                """,
+                ("matriz", "Revenda Pro - Matriz", "", "", "", secret_url, datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
+            )
 
-    cur.execute("SELECT id FROM lojas ORDER BY id ASC LIMIT 1")
-    primeira_loja = cur.fetchone()
-    primeira_loja_id = int(primeira_loja["id"]) if primeira_loja else 1
+        cur.execute("SELECT id FROM lojas ORDER BY id ASC LIMIT 1")
+        primeira_loja = cur.fetchone()
+        primeira_loja_id = int(primeira_loja["id"]) if primeira_loja else 1
 
-    cur.execute("SELECT id FROM usuarios WHERE username = 'admin'")
-    if not cur.fetchone():
-        cur.execute(
-            """
-            INSERT INTO usuarios (username, nome_completo, senha_hash, perfil, loja_id, ativo)
-            VALUES (?, ?, ?, 'admin', NULL, 1)
-            """,
-            ("admin", "Administrador Geral", hash_senha("admin123")),
-        )
+        cur.execute("SELECT id FROM usuarios WHERE username = 'admin'")
+        if not cur.fetchone():
+            cur.execute(
+                "INSERT INTO usuarios (username, nome_completo, senha_hash, perfil, loja_id, ativo) VALUES (?, ?, ?, 'admin', NULL, 1)",
+                ("admin", "Administrador Geral", hash_senha("admin123")),
+            )
 
-    cur.execute("SELECT id FROM usuarios WHERE username = 'vendedor'")
-    if not cur.fetchone():
-        cur.execute(
-            """
-            INSERT INTO usuarios (username, nome_completo, senha_hash, perfil, loja_id, ativo)
-            VALUES (?, ?, ?, 'vendedor', ?, 1)
-            """,
-            ("vendedor", "Vendedor Padrao", hash_senha("123456"), primeira_loja_id),
-        )
-
-    conn.commit()
-    conn.close()
+        cur.execute("SELECT id FROM usuarios WHERE username = 'vendedor'")
+        if not cur.fetchone():
+            cur.execute(
+                "INSERT INTO usuarios (username, nome_completo, senha_hash, perfil, loja_id, ativo) VALUES (?, ?, ?, 'vendedor', ?, 1)",
+                ("vendedor", "Vendedor Padrao", hash_senha("123456"), primeira_loja_id),
+            )
+        conn.commit()
+    finally:
+        conn.close()
 
 
 def init_store_db(loja: dict):
@@ -216,6 +195,23 @@ def init_store_db(loja: dict):
                     valor_venda REAL NOT NULL DEFAULT 0,
                     pagamento TEXT DEFAULT 'A vista',
                     data_venda TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS notas_fiscais (
+                    id SERIAL PRIMARY KEY,
+                    numero_nfe TEXT NOT NULL,
+                    serie TEXT DEFAULT '1',
+                    tipo_operacao TEXT DEFAULT 'Venda de Veiculo',
+                    destinatario TEXT NOT NULL,
+                    cpf_cnpj TEXT DEFAULT '',
+                    veiculo_placa TEXT DEFAULT '',
+                    valor_total REAL NOT NULL DEFAULT 0,
+                    chave_acesso TEXT DEFAULT '',
+                    status TEXT DEFAULT 'Emitida',
+                    data_emissao TEXT NOT NULL
                 )
                 """
             )
@@ -268,6 +264,23 @@ def init_store_db(loja: dict):
             )
             """
         )
+        cur.execute(
+            """
+            CREATE TABLE IF NOT EXISTS notas_fiscais (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                numero_nfe TEXT NOT NULL,
+                serie TEXT DEFAULT '1',
+                tipo_operacao TEXT DEFAULT 'Venda de Veiculo',
+                destinatario TEXT NOT NULL,
+                cpf_cnpj TEXT DEFAULT '',
+                veiculo_placa TEXT DEFAULT '',
+                valor_total REAL NOT NULL DEFAULT 0,
+                chave_acesso TEXT DEFAULT '',
+                status TEXT DEFAULT 'Emitida',
+                data_emissao TEXT NOT NULL
+            )
+            """
+        )
         conn.commit()
     finally:
         conn.close()
@@ -280,8 +293,7 @@ def listar_lojas(apenas_ativas: bool = True):
         if apenas_ativas:
             sql += " WHERE ativa = 1"
         sql += " ORDER BY id ASC"
-        rows = conn.execute(sql).fetchall()
-        return [dict(r) for r in rows]
+        return [dict(r) for r in conn.execute(sql).fetchall()]
     finally:
         conn.close()
 
@@ -298,28 +310,25 @@ def obter_loja_por_id(loja_id):
 
 
 def criar_loja(codigo: str, nome_sistema: str, cnpj: str, telefone: str, cidade: str, db_url: str):
-    cod_limpo = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in codigo.strip().lower())
-    if not cod_limpo:
-        raise ValueError("Informe um codigo identificador valido para a loja.")
-    if not nome_sistema.strip():
-        raise ValueError("Informe o Nome do Sistema da loja.")
+    base_nome = nome_sistema.strip() or f"Loja {datetime.now().strftime('%H%M')}"
+    cod_bruto = codigo.strip().lower() or base_nome.lower()
+    cod_limpo = "".join(ch if ch.isalnum() or ch in ("_", "-") else "_" for ch in cod_bruto).strip("_") or "loja"
 
     conn = get_master_conn()
     try:
+        existente = conn.execute("SELECT id FROM lojas WHERE codigo = ?", (cod_limpo,)).fetchone()
+        if existente:
+            sufixo = 2
+            while conn.execute("SELECT id FROM lojas WHERE codigo = ?", (f"{cod_limpo}_{sufixo}",)).fetchone():
+                sufixo += 1
+            cod_limpo = f"{cod_limpo}_{sufixo}"
+
         conn.execute(
             """
             INSERT INTO lojas (codigo, nome_sistema, cnpj, telefone, cidade, db_url, ativa, criado_em)
             VALUES (?, ?, ?, ?, ?, ?, 1, ?)
             """,
-            (
-                cod_limpo,
-                nome_sistema.strip(),
-                cnpj.strip(),
-                telefone.strip(),
-                cidade.strip(),
-                db_url.strip(),
-                datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
-            ),
+            (cod_limpo, base_nome, cnpj.strip(), telefone.strip(), cidade.strip(), db_url.strip(), datetime.now().strftime("%Y-%m-%d %H:%M:%S")),
         )
         conn.commit()
         row = conn.execute("SELECT * FROM lojas WHERE codigo = ?", (cod_limpo,)).fetchone()
@@ -336,20 +345,8 @@ def atualizar_loja(loja_id: int, nome_sistema: str, cnpj: str, telefone: str, ci
     conn = get_master_conn()
     try:
         conn.execute(
-            """
-            UPDATE lojas
-            SET nome_sistema = ?, cnpj = ?, telefone = ?, cidade = ?, db_url = ?, ativa = ?
-            WHERE id = ?
-            """,
-            (
-                nome_sistema.strip(),
-                cnpj.strip(),
-                telefone.strip(),
-                cidade.strip(),
-                db_url.strip(),
-                1 if ativa else 0,
-                int(loja_id),
-            ),
+            "UPDATE lojas SET nome_sistema = ?, cnpj = ?, telefone = ?, cidade = ?, db_url = ?, ativa = ? WHERE id = ?",
+            (nome_sistema.strip(), cnpj.strip(), telefone.strip(), cidade.strip(), db_url.strip(), 1 if ativa else 0, int(loja_id)),
         )
         conn.commit()
     finally:
@@ -383,17 +380,8 @@ def criar_usuario(username: str, nome_completo: str, senha: str, perfil: str, lo
     conn = get_master_conn()
     try:
         conn.execute(
-            """
-            INSERT INTO usuarios (username, nome_completo, senha_hash, perfil, loja_id, ativo)
-            VALUES (?, ?, ?, ?, ?, 1)
-            """,
-            (
-                user_clean,
-                (nome_completo or user_clean).strip(),
-                hash_senha(senha),
-                perfil,
-                int(loja_id) if loja_id is not None else None,
-            ),
+            "INSERT INTO usuarios (username, nome_completo, senha_hash, perfil, loja_id, ativo) VALUES (?, ?, ?, ?, ?, 1)",
+            (user_clean, (nome_completo or user_clean).strip(), hash_senha(senha), perfil, int(loja_id) if loja_id is not None else None),
         )
         conn.commit()
     finally:
@@ -405,191 +393,120 @@ def autenticar_usuario(username: str, senha: str):
     senha_h = hash_senha(senha or "")
     conn = get_master_conn()
     try:
-        row = conn.execute(
-            "SELECT * FROM usuarios WHERE username = ? AND ativo = 1",
-            (user_clean,),
-        ).fetchone()
+        row = conn.execute("SELECT * FROM usuarios WHERE username = ? AND ativo = 1", (user_clean,)).fetchone()
         if not row:
             return None
         user = dict(row)
-        if user["senha_hash"] != senha_h:
-            return None
-        return user
+        return user if user["senha_hash"] == senha_h else None
+    finally:
+        conn.close()
+
+
+def _query_store(loja: dict, sql_sqlite: str, params_sqlite: tuple, sql_pg: str, params_pg: tuple, fetch: bool = True):
+    db_url = (loja.get("db_url") or "").strip()
+    if is_postgres_url(db_url):
+        if not HAS_PSYCOPG2:
+            return [] if fetch else None
+        conn = get_store_conn(loja)
+        try:
+            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor) if fetch else conn.cursor()
+            cur.execute(sql_pg, params_pg)
+            res = [dict(r) for r in cur.fetchall()] if fetch else None
+            conn.commit()
+            return res
+        finally:
+            conn.close()
+
+    conn = get_store_conn(loja)
+    try:
+        cur = conn.cursor()
+        cur.execute(sql_sqlite, params_sqlite)
+        res = [dict(r) for r in cur.fetchall()] if fetch else None
+        conn.commit()
+        return res
     finally:
         conn.close()
 
 
 def carregar_veiculos(loja: dict):
-    db_url = (loja.get("db_url") or "").strip()
-    if is_postgres_url(db_url):
-        if not HAS_PSYCOPG2:
-            return []
-        conn = get_store_conn(loja)
-        try:
-            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-            cur.execute("SELECT * FROM veiculos ORDER BY id DESC")
-            return [dict(r) for r in cur.fetchall()]
-        finally:
-            conn.close()
-    conn = get_store_conn(loja)
-    try:
-        rows = conn.execute("SELECT * FROM veiculos ORDER BY id DESC").fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    return _query_store(loja, "SELECT * FROM veiculos ORDER BY id DESC", (), "SELECT * FROM veiculos ORDER BY id DESC", (), True)
 
 
 def inserir_veiculo(loja: dict, marca: str, modelo: str, ano: int, placa: str, cor: str, preco: float, custo_oficina: float):
     agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    db_url = (loja.get("db_url") or "").strip()
-    if is_postgres_url(db_url):
-        conn = get_store_conn(loja)
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO veiculos (marca, modelo, ano, placa, cor, preco, status, custo_oficina, criado_em)
-                VALUES (%s, %s, %s, %s, %s, %s, 'Disponivel', %s, %s)
-                """,
-                (marca.strip(), modelo.strip(), int(ano), placa.strip().upper(), cor.strip(), float(preco), float(custo_oficina), agora),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        return
-    conn = get_store_conn(loja)
-    try:
-        conn.execute(
-            """
-            INSERT INTO veiculos (marca, modelo, ano, placa, cor, preco, status, custo_oficina, criado_em)
-            VALUES (?, ?, ?, ?, ?, ?, 'Disponivel', ?, ?)
-            """,
-            (marca.strip(), modelo.strip(), int(ano), placa.strip().upper(), cor.strip(), float(preco), float(custo_oficina), agora),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    vals = (marca.strip(), modelo.strip(), int(ano), placa.strip().upper(), cor.strip(), float(preco), float(custo_oficina), agora)
+    _query_store(
+        loja,
+        "INSERT INTO veiculos (marca, modelo, ano, placa, cor, preco, status, custo_oficina, criado_em) VALUES (?, ?, ?, ?, ?, ?, 'Disponivel', ?, ?)",
+        vals,
+        "INSERT INTO veiculos (marca, modelo, ano, placa, cor, preco, status, custo_oficina, criado_em) VALUES (%s, %s, %s, %s, %s, %s, 'Disponivel', %s, %s)",
+        vals,
+        False,
+    )
 
 
 def carregar_clientes(loja: dict):
-    db_url = (loja.get("db_url") or "").strip()
-    if is_postgres_url(db_url):
-        if not HAS_PSYCOPG2:
-            return []
-        conn = get_store_conn(loja)
-        try:
-            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-            cur.execute("SELECT * FROM clientes ORDER BY id DESC")
-            return [dict(r) for r in cur.fetchall()]
-        finally:
-            conn.close()
-    conn = get_store_conn(loja)
-    try:
-        rows = conn.execute("SELECT * FROM clientes ORDER BY id DESC").fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    return _query_store(loja, "SELECT * FROM clientes ORDER BY id DESC", (), "SELECT * FROM clientes ORDER BY id DESC", (), True)
 
 
 def inserir_cliente(loja: dict, nome: str, cpf_cnpj: str, telefone: str, cidade: str):
     agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    db_url = (loja.get("db_url") or "").strip()
-    if is_postgres_url(db_url):
-        conn = get_store_conn(loja)
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO clientes (nome, cpf_cnpj, telefone, cidade, criado_em)
-                VALUES (%s, %s, %s, %s, %s)
-                """,
-                (nome.strip(), cpf_cnpj.strip(), telefone.strip(), cidade.strip(), agora),
-            )
-            conn.commit()
-        finally:
-            conn.close()
-        return
-    conn = get_store_conn(loja)
-    try:
-        conn.execute(
-            """
-            INSERT INTO clientes (nome, cpf_cnpj, telefone, cidade, criado_em)
-            VALUES (?, ?, ?, ?, ?)
-            """,
-            (nome.strip(), cpf_cnpj.strip(), telefone.strip(), cidade.strip(), agora),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    vals = (nome.strip(), cpf_cnpj.strip(), telefone.strip(), cidade.strip(), agora)
+    _query_store(
+        loja,
+        "INSERT INTO clientes (nome, cpf_cnpj, telefone, cidade, criado_em) VALUES (?, ?, ?, ?, ?)",
+        vals,
+        "INSERT INTO clientes (nome, cpf_cnpj, telefone, cidade, criado_em) VALUES (%s, %s, %s, %s, %s)",
+        vals,
+        False,
+    )
 
 
 def carregar_vendas(loja: dict):
-    db_url = (loja.get("db_url") or "").strip()
-    if is_postgres_url(db_url):
-        if not HAS_PSYCOPG2:
-            return []
-        conn = get_store_conn(loja)
-        try:
-            cur = conn.cursor(cursor_factory=psycopg2.extras.RealDictCursor)
-            cur.execute("SELECT * FROM vendas ORDER BY id DESC")
-            return [dict(r) for r in cur.fetchall()]
-        finally:
-            conn.close()
-    conn = get_store_conn(loja)
-    try:
-        rows = conn.execute("SELECT * FROM vendas ORDER BY id DESC").fetchall()
-        return [dict(r) for r in rows]
-    finally:
-        conn.close()
+    return _query_store(loja, "SELECT * FROM vendas ORDER BY id DESC", (), "SELECT * FROM vendas ORDER BY id DESC", (), True)
 
 
 def registrar_venda(loja: dict, veiculo_id, veiculo_desc: str, cliente_nome: str, valor_venda: float, pagamento: str):
     data_venda = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
-    db_url = (loja.get("db_url") or "").strip()
-    if is_postgres_url(db_url):
-        conn = get_store_conn(loja)
-        try:
-            cur = conn.cursor()
-            cur.execute(
-                """
-                INSERT INTO vendas (veiculo_id, veiculo_desc, cliente_nome, valor_venda, pagamento, data_venda)
-                VALUES (%s, %s, %s, %s, %s, %s)
-                """,
-                (veiculo_id, veiculo_desc, cliente_nome, float(valor_venda), pagamento, data_venda),
-            )
-            if veiculo_id is not None:
-                cur.execute("UPDATE veiculos SET status = 'Vendido' WHERE id = %s", (int(veiculo_id),))
-            conn.commit()
-        finally:
-            conn.close()
-        return
-    conn = get_store_conn(loja)
-    try:
-        conn.execute(
-            """
-            INSERT INTO vendas (veiculo_id, veiculo_desc, cliente_nome, valor_venda, pagamento, data_venda)
-            VALUES (?, ?, ?, ?, ?, ?)
-            """,
-            (veiculo_id, veiculo_desc, cliente_nome, float(valor_venda), pagamento, data_venda),
-        )
-        if veiculo_id is not None:
-            conn.execute("UPDATE veiculos SET status = 'Vendido' WHERE id = ?", (int(veiculo_id),))
-        conn.commit()
-    finally:
-        conn.close()
+    vals = (veiculo_id, veiculo_desc, cliente_nome, float(valor_venda), pagamento, data_venda)
+    _query_store(
+        loja,
+        "INSERT INTO vendas (veiculo_id, veiculo_desc, cliente_nome, valor_venda, pagamento, data_venda) VALUES (?, ?, ?, ?, ?, ?)",
+        vals,
+        "INSERT INTO vendas (veiculo_id, veiculo_desc, cliente_nome, valor_venda, pagamento, data_venda) VALUES (%s, %s, %s, %s, %s, %s)",
+        vals,
+        False,
+    )
+    if veiculo_id is not None:
+        _query_store(loja, "UPDATE veiculos SET status = 'Vendido' WHERE id = ?", (int(veiculo_id),), "UPDATE veiculos SET status = 'Vendido' WHERE id = %s", (int(veiculo_id),), False)
+
+
+def carregar_notas_fiscais(loja: dict):
+    return _query_store(loja, "SELECT * FROM notas_fiscais ORDER BY id DESC", (), "SELECT * FROM notas_fiscais ORDER BY id DESC", (), True)
+
+
+def registrar_nota_fiscal(loja: dict, numero_nfe: str, serie: str, tipo_operacao: str, destinatario: str, cpf_cnpj: str, veiculo_placa: str, valor_total: float, chave_acesso: str, status: str):
+    agora = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+    vals = (numero_nfe.strip(), serie.strip() or "1", tipo_operacao.strip(), destinatario.strip(), cpf_cnpj.strip(), veiculo_placa.strip().upper(), float(valor_total), chave_acesso.strip(), status.strip(), agora)
+    _query_store(
+        loja,
+        "INSERT INTO notas_fiscais (numero_nfe, serie, tipo_operacao, destinatario, cpf_cnpj, veiculo_placa, valor_total, chave_acesso, status, data_emissao) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        vals,
+        "INSERT INTO notas_fiscais (numero_nfe, serie, tipo_operacao, destinatario, cpf_cnpj, veiculo_placa, valor_total, chave_acesso, status, data_emissao) VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+        vals,
+        False,
+    )
 
 
 def render_login(lojas_ativas):
     st.markdown("## Acesso ao Sistema Multi-Loja")
     st.caption("Selecione a loja/unidade e entre com suas credenciais.")
-
     if not lojas_ativas:
-        st.error("Nenhuma loja ativa encontrada no banco mestre.")
+        st.error("Nenhuma loja ativa encontrada.")
         return
-
     opcoes_lojas = {f"{l['nome_sistema']} ({l['codigo']})": l for l in lojas_ativas}
-    rotulo_selecionado = st.selectbox("Loja / Unidade", list(opcoes_lojas.keys()))
-    loja_escolhida = opcoes_lojas[rotulo_selecionado]
+    rotulo = st.selectbox("Loja / Unidade", list(opcoes_lojas.keys()))
+    loja_escolhida = opcoes_lojas[rotulo]
 
     with st.form("form_login_multiloja"):
         usuario = st.text_input("Usuario", placeholder="admin")
@@ -601,46 +518,39 @@ def render_login(lojas_ativas):
         if not user:
             st.error("Usuario ou senha invalidos.")
             return
-
-        if user["perfil"] != "admin" and user.get("loja_id") is not None:
-            if int(user["loja_id"]) != int(loja_escolhida["id"]):
-                loja_vinculada = obter_loja_por_id(user["loja_id"])
-                nome_vinc = loja_vinculada["nome_sistema"] if loja_vinculada else f"ID {user['loja_id']}"
-                st.error(f"Seu usuario pertence a unidade: {nome_vinc}. Selecione ela em Loja / Unidade.")
-                return
-
+        if user["perfil"] != "admin" and user.get("loja_id") is not None and int(user["loja_id"]) != int(loja_escolhida["id"]):
+            loja_vinc = obter_loja_por_id(user["loja_id"])
+            nome_vinc = loja_vinc["nome_sistema"] if loja_vinc else f"ID {user['loja_id']}"
+            st.error(f"Seu usuario pertence a unidade: {nome_vinc}.")
+            return
         st.session_state["usuario_logado"] = user
         st.session_state["loja_ativa_id"] = int(loja_escolhida["id"])
         st.rerun()
 
 
-def render_lojas_e_bancos(usuario):
+def render_lojas_e_bancos():
     st.subheader("Lojas & Bancos de Dados")
-    st.write("Crie novas lojas com nome proprio do sistema e banco isolado (SQLite por loja ou URL PostgreSQL).")
+    st.write("Cadastre novas lojas com nome proprio do sistema e banco isolado (SQLite por loja ou PostgreSQL).")
 
-    with st.expander("Cadastrar Nova Loja", expanded=True):
-        with st.form("form_nova_loja"):
-            col1, col2 = st.columns(2)
-            with col1:
-                nome_sistema = st.text_input("Nome do Sistema da Loja", placeholder="Ex: Revenda Pro - Zona Sul")
-                codigo = st.text_input("Codigo Identificador", placeholder="Ex: zona_sul")
-                cidade = st.text_input("Cidade / UF", placeholder="Ex: Natal - RN")
-            with col2:
-                cnpj = st.text_input("CNPJ", placeholder="00.000.000/0001-00")
-                telefone = st.text_input("Telefone / WhatsApp", placeholder="(84) 99999-9999")
-                db_url = st.text_input(
-                    "URL PostgreSQL (opcional - deixe vazio para SQLite isolado da loja)",
-                    placeholder="postgresql://usuario:senha@host:5432/banco",
-                )
+    with st.form("form_nova_loja", clear_on_submit=True):
+        c1, c2 = st.columns(2)
+        with c1:
+            nome_sistema = st.text_input("Nome do Sistema da Loja", placeholder="Ex: Revenda Pro - Zona Sul")
+            codigo = st.text_input("Codigo Identificador", placeholder="Ex: zona_sul")
+            cidade = st.text_input("Cidade / UF", placeholder="Ex: Natal - RN")
+        with c2:
+            cnpj = st.text_input("CNPJ", placeholder="00.000.000/0001-00")
+            telefone = st.text_input("Telefone / WhatsApp", placeholder="(84) 99999-9999")
+            db_url = st.text_input("URL PostgreSQL (opcional)", placeholder="postgresql://usuario:senha@host:5432/banco")
 
-            salvar_loja = st.form_submit_button("Criar Loja e Inicializar Banco", type="primary")
-            if salvar_loja:
-                try:
-                    nova = criar_loja(codigo, nome_sistema, cnpj, telefone, cidade, db_url)
-                    st.success(f"Loja '{nova['nome_sistema']}' criada e banco inicializado com sucesso!")
-                    st.rerun()
-                except Exception as e:
-                    st.error(f"Erro ao criar loja: {e}")
+        if st.form_submit_button("Criar Loja e Inicializar Banco", type="primary"):
+            try:
+                nova = criar_loja(codigo, nome_sistema, cnpj, telefone, cidade, db_url)
+                st.session_state["loja_ativa_id"] = int(nova["id"])
+                st.success(f"Loja '{nova['nome_sistema']}' (codigo: {nova['codigo']}) criada e ativada!")
+                st.rerun()
+            except Exception as e:
+                st.error(f"Nao foi possivel criar a loja: {e}")
 
     todas_lojas = listar_lojas(apenas_ativas=False)
     st.markdown("### Lojas Cadastradas")
@@ -673,7 +583,7 @@ def render_usuarios_permissoes():
     lojas = listar_lojas(apenas_ativas=False)
     mapa_lojas = {f"{l['nome_sistema']} ({l['codigo']})": l["id"] for l in lojas}
 
-    with st.form("form_novo_usuario"):
+    with st.form("form_novo_usuario", clear_on_submit=True):
         c1, c2, c3 = st.columns(3)
         username = c1.text_input("Login / Usuario")
         nome_completo = c2.text_input("Nome Completo")
@@ -693,21 +603,11 @@ def render_usuarios_permissoes():
             except Exception as e:
                 st.error(f"Erro ao cadastrar usuario: {e}")
 
-    st.markdown("### Usuarios Cadastrados")
     usuarios = listar_usuarios()
     if usuarios:
+        st.markdown("### Usuarios Cadastrados")
         st.dataframe(
-            [
-                {
-                    "ID": u["id"],
-                    "Usuario": u["username"],
-                    "Nome": u["nome_completo"],
-                    "Perfil": u["perfil"],
-                    "Loja Vinculada": u["nome_loja"],
-                    "Ativo": "Sim" if u["ativo"] else "Nao",
-                }
-                for u in usuarios
-            ],
+            [{"ID": u["id"], "Usuario": u["username"], "Nome": u["nome_completo"], "Perfil": u["perfil"], "Loja Vinculada": u["nome_loja"], "Ativo": "Sim" if u["ativo"] else "Nao"} for u in usuarios],
             use_container_width=True,
         )
 
@@ -717,6 +617,7 @@ def render_dashboard(loja: dict):
     veiculos = carregar_veiculos(loja)
     clientes = carregar_clientes(loja)
     vendas = carregar_vendas(loja)
+    notas = carregar_notas_fiscais(loja)
 
     disponiveis = sum(1 for v in veiculos if v.get("status") != "Vendido")
     faturamento = sum(float(v.get("valor_venda") or 0) for v in vendas)
@@ -724,13 +625,13 @@ def render_dashboard(loja: dict):
     m1, m2, m3, m4 = st.columns(4)
     m1.metric("Veiculos no Estoque", len(veiculos))
     m2.metric("Disponiveis", disponiveis)
-    m3.metric("Clientes", len(clientes))
-    m4.metric("Faturamento (Vendas)", f"R$ {faturamento:,.2f}")
+    m3.metric("Faturamento (Vendas)", f"R$ {faturamento:,.2f}")
+    m4.metric("Notas Fiscais", len(notas))
 
 
 def render_estoque(loja: dict):
     st.subheader("Estoque de Veiculos")
-    with st.form("form_add_veiculo"):
+    with st.form("form_add_veiculo", clear_on_submit=True):
         c1, c2, c3, c4 = st.columns(4)
         marca = c1.text_input("Marca", placeholder="Toyota")
         modelo = c2.text_input("Modelo", placeholder="Corolla XEi")
@@ -759,7 +660,7 @@ def render_estoque(loja: dict):
 
 def render_clientes(loja: dict):
     st.subheader("Clientes")
-    with st.form("form_add_cliente"):
+    with st.form("form_add_cliente", clear_on_submit=True):
         c1, c2, c3, c4 = st.columns(4)
         nome = c1.text_input("Nome Completo")
         cpf_cnpj = c2.text_input("CPF / CNPJ")
@@ -810,7 +711,6 @@ def render_vendas_e_contrato(loja: dict):
     if vendas:
         st.markdown("### Historico de Vendas")
         st.dataframe(vendas, use_container_width=True)
-
         ultima = vendas[0]
         dados_contrato = {
             "Loja": loja["nome_sistema"],
@@ -820,13 +720,57 @@ def render_vendas_e_contrato(loja: dict):
             "Valor": f"R$ {float(ultima.get('valor_venda') or 0):,.2f}",
             "Pagamento": ultima.get("pagamento", ""),
         }
-        pdf_bytes = gerar_contrato_venda(dados_contrato)
         st.download_button(
             label="Baixar Contrato da Ultima Venda",
-            data=pdf_bytes,
+            data=gerar_contrato_venda(dados_contrato),
             file_name=f"contrato_venda_{ultima.get('id', 'novo')}.pdf",
             mime="application/pdf",
         )
+
+
+def render_notas_fiscais(loja: dict):
+    st.subheader("Notas Fiscais / NF-e")
+    st.write("Registre e consulte notas fiscais emitidas ou recebidas nesta unidade.")
+
+    with st.form("form_nova_nfe", clear_on_submit=True):
+        c1, c2, c3, c4 = st.columns(4)
+        numero_nfe = c1.text_input("Numero da NF-e", placeholder="000125")
+        serie = c2.text_input("Serie", value="1")
+        tipo_op = c3.selectbox("Operacao", ["Venda de Veiculo", "Entrada / Compra", "Servico / Oficina", "Devolucao"])
+        status_nfe = c4.selectbox("Status", ["Emitida", "Autorizada", "Pendente", "Cancelada"])
+
+        c5, c6, c7, c8 = st.columns(4)
+        destinatario = c5.text_input("Cliente / Destinatario / Fornecedor")
+        cpf_cnpj = c6.text_input("CPF / CNPJ")
+        placa = c7.text_input("Placa do Veiculo", placeholder="ABC1D23")
+        valor_total = c8.number_input("Valor Total (R$)", min_value=0.0, step=500.0)
+
+        chave_acesso = st.text_input("Chave de Acesso / Observacao Fiscal (opcional)")
+
+        if st.form_submit_button("Registrar Nota Fiscal", type="primary"):
+            if not numero_nfe.strip() or not destinatario.strip():
+                st.error("Preencha o Numero da NF-e e o Destinatario.")
+            else:
+                registrar_nota_fiscal(loja, numero_nfe, serie, tipo_op, destinatario, cpf_cnpj, placa, float(valor_total), chave_acesso, status_nfe)
+                st.success("Nota fiscal registrada na unidade!")
+                st.rerun()
+
+    notas = carregar_notas_fiscais(loja)
+    if notas:
+        st.markdown("### Notas Fiscais da Loja")
+        st.dataframe(notas, use_container_width=True)
+        resumo_txt = "\n".join(
+            f"NF-e {n['numero_nfe']} | Serie {n['serie']} | {n['destinatario']} | R$ {float(n.get('valor_total') or 0):,.2f} | {n['status']}"
+            for n in notas
+        ).encode("utf-8", "replace")
+        st.download_button(
+            label="Exportar Relacao de NF-e (.txt)",
+            data=resumo_txt,
+            file_name=f"notas_fiscais_{loja['codigo']}.txt",
+            mime="text/plain",
+        )
+    else:
+        st.info("Nenhuma nota fiscal registrada nesta loja ainda.")
 
 
 def main():
@@ -855,18 +799,14 @@ def main():
         st.markdown(f"### {loja_sessao['nome_sistema']}")
         if usuario["perfil"] == "admin" and lojas_ativas:
             rotulos = [f"{l['nome_sistema']} ({l['codigo']})" for l in lojas_ativas]
-            idx_atual = 0
-            for idx, l in enumerate(lojas_ativas):
-                if int(l["id"]) == int(loja_sessao["id"]):
-                    idx_atual = idx
-                    break
+            idx_atual = next((idx for idx, l in enumerate(lojas_ativas) if int(l["id"]) == int(loja_sessao["id"])), 0)
             escolha_sidebar = st.selectbox("Trocar Loja Ativa", rotulos, index=idx_atual)
             loja_escolhida_sb = lojas_ativas[rotulos.index(escolha_sidebar)]
             if int(loja_escolhida_sb["id"]) != int(loja_sessao["id"]):
                 st.session_state["loja_ativa_id"] = int(loja_escolhida_sb["id"])
                 st.rerun()
 
-        opcoes_menu = ["Painel", "Estoque", "Clientes", "Vendas & Contrato"]
+        opcoes_menu = ["Painel", "Estoque", "Clientes", "Vendas & Contrato", "Notas Fiscais / NF-e"]
         if usuario["perfil"] == "admin":
             opcoes_menu.extend(["Lojas & Bancos", "Usuarios & Permissoes"])
 
@@ -885,8 +825,10 @@ def main():
         render_clientes(loja_sessao)
     elif pagina == "Vendas & Contrato":
         render_vendas_e_contrato(loja_sessao)
+    elif pagina == "Notas Fiscais / NF-e":
+        render_notas_fiscais(loja_sessao)
     elif pagina == "Lojas & Bancos" and usuario["perfil"] == "admin":
-        render_lojas_e_bancos(usuario)
+        render_lojas_e_bancos()
     elif pagina == "Usuarios & Permissoes" and usuario["perfil"] == "admin":
         render_usuarios_permissoes()
 
