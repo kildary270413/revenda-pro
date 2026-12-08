@@ -1,0 +1,8 @@
+streamlit
+pandas
+fpdf2
+requests
+cryptography
+lxml
+signxml
+psycopg2-binary
